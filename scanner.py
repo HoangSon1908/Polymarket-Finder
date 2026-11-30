@@ -13,7 +13,7 @@ from requests.adapters import HTTPAdapter
 import streamlit as st
 
 st.set_page_config(
-    page_title="Polymarket Pro Wallet Finder (v6.1)",
+    page_title="Polymarket Pro Wallet Finder (v6.2)",
     page_icon="📡",
     layout="wide",
 )
@@ -53,7 +53,7 @@ RANGE_OPTIONS: dict[str, str] = {
 STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
     "Chuẩn Copy-Trade (4/4)": {
         "min_net_pnl": 1000.0,
-        "min_pv_pct": 3.0,
+        "min_pv_pct": 1.0,
         "min_markets": 100,
         "max_markets": 4000,
         "max_dead_open": 1500,
@@ -65,8 +65,8 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
         "min_act_matched": 25,
         "min_hold_redeem": 80.0,
         "min_zero_sell_pct": 75.0,
-        "min_true_roi": 5.0,
-        "min_cap_edge": 3.0,
+        "min_true_roi": 3.0,
+        "min_cap_edge": 2.5,
         "min_z_score": 1.65,
         "max_w_entry": 78.0,
         "min_core_band": 70.0,
@@ -79,7 +79,7 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
     },
     "Nới lỏng Săn Gem (3/4+)": {
         "min_net_pnl": 1000.0,
-        "min_pv_pct": 2.5,
+        "min_pv_pct": 1.0,
         "min_markets": 60,
         "max_markets": 4000,
         "max_dead_open": 1500,
@@ -91,8 +91,8 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
         "min_act_matched": 20,
         "min_hold_redeem": 75.0,
         "min_zero_sell_pct": 70.0,
-        "min_true_roi": 4.0,
-        "min_cap_edge": 2.5,
+        "min_true_roi": 2.0,
+        "min_cap_edge": 2.0,
         "min_z_score": 1.35,
         "max_w_entry": 80.0,
         "min_core_band": 65.0,
@@ -113,7 +113,7 @@ def get_http_session() -> requests.Session:
         sess = requests.Session()
         adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
         sess.mount("https://", adapter)
-        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Wallet-Finder/6.1"})
+        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Wallet-Finder/6.2"})
         _THREAD_LOCAL.session = sess
     return sess
 
@@ -478,15 +478,32 @@ def _build_ledger(raw_pos: list[dict[str, Any]], raw_act: list[dict[str, Any]]) 
         avg_p = sf(p.get("avg_price"))
         cur_sz = sf(p.get("current_size"))
         entry_cost = sf(p.get("entry_cost_usdc"))
-        true_cost = (
-            entry_cost
-            if entry_cost > 0
-            else (act.get("buy_usdc", 0.0) if act.get("buy_usdc", 0.0) > 0 else cur_sz * avg_p)
-        )
-        total_pnl = sf(p.get("realized_pnl")) + sf(p.get("unrealized_pnl"))
+        realized_pnl = sf(p.get("realized_pnl"))
+        unrealized_pnl = sf(p.get("unrealized_pnl"))
+        total_pnl = realized_pnl + unrealized_pnl
+
+        # Suy luận vốn chuẩn (vá lỗi Size TB = $0 khi kèo CLOSED cũ thiếu entry_cost_usdc & nằm ngoài Activity)
+        clob_cost = max(entry_cost, act.get("buy_usdc", 0.0))
+        if clob_cost > 0.05:
+            true_cost = clob_cost
+        elif status == "OPEN" and cur_sz > 0 and avg_p > 0:
+            true_cost = cur_sz * avg_p
+        elif status != "OPEN" and realized_pnl > 0 and 0.005 < avg_p < 0.995:
+            true_cost = realized_pnl * avg_p / (1.0 - avg_p)
+        elif status != "OPEN" and realized_pnl < 0:
+            true_cost = abs(realized_pnl)
+        elif status != "OPEN" and total_pnl > 0 and 0.005 < avg_p < 0.995:
+            true_cost = total_pnl * avg_p / (1.0 - avg_p)
+        elif status != "OPEN" and total_pnl < 0:
+            true_cost = abs(total_pnl)
+        else:
+            true_cost = cur_sz * avg_p
 
         buys, sells, redeems = int(act.get("buys", 0)), int(act.get("sells", 0)), int(act.get("redeems", 0))
         has_act = (buys + sells + redeems) > 0
+        if status != "OPEN" and true_cost <= 0.01 and abs(total_pnl) <= 1e-6 and not has_act:
+            continue
+
         hold_h = np.nan
         if buys > 0 and act.get("buy_ts_w", 0.0) > 0 and act.get("last_exit_ts", 0.0) > 0:
             vwap_buy_ts = act["buy_ts_w"] / max(act["buy_usdc"], float(buys))
@@ -565,7 +582,8 @@ def _evaluate_4_pillars(pos_df: pd.DataFrame, cfg: dict[str, Any]) -> dict[str, 
     # Lưới 1 & 2: Timing, Size & Diamond Hands
     act_matched = settled[settled["has_act_match"]]
     zero_sell_pct = float((act_matched["sell_count"] == 0).mean() * 100.0) if not act_matched.empty else 0.0
-    med_pos = float(settled["true_cost"].median())
+    sized = settled[settled["true_cost"] > 1.0]
+    med_pos = float(sized["true_cost"].median()) if not sized.empty else 0.0
 
     valid_holds = pos_df[pos_df["hold_hours"].notna()]
     med_hold = float(valid_holds["hold_hours"].median()) if not valid_holds.empty else 0.0
@@ -782,8 +800,8 @@ with st.sidebar:
     st.divider()
     st.markdown(
         f"""
-* **Bề mặt:** PnL ≥ `${cfg['min_net_pnl']:,.0f}` • P/V ≥ `{cfg['min_pv_pct']}%`
-* **Độ tươi:** `{cfg['min_markets']}–{cfg['max_markets']}` kèo • ≤ `{int(cfg['max_inactive_days'])}d`
+* **Bước 2A (Bề mặt):** PnL ≥ `${cfg['min_net_pnl']:,.0f}` • P/V ≥ `{cfg['min_pv_pct']}%`
+* **Bước 2B (Thăm dò):** `{cfg['min_markets']}–{cfg['max_markets']}` kèo • ≤ `{int(cfg['max_inactive_days'])}d`
 * **Lưới 1:** Size ≥ `${cfg['min_med_pos_usdc']:,.0f}` • Hold ≥ `{cfg['min_hold_hours']}h`
 * **Lưới 2:** Zero-Sell ≥ `{cfg['min_zero_sell_pct']:.0f}%` • REDEEM ≥ `{cfg['min_hold_redeem']:.0f}%`
 * **Lưới 3:** ROI ≥ `{cfg['min_true_roi']}%` • Edge ≥ `+{cfg['min_cap_edge']}%` • `Z ≥ {cfg['min_z_score']}`
@@ -803,7 +821,16 @@ with st.sidebar:
 # ======================== MAIN DASHBOARD ========================
 st.title("📡 Polymarket Pro Wallet Finder")
 
-with st.expander("📖 Xem nhanh cơ chế 4 Lưới Lọc (Chỉ đọc)", expanded=False):
+with st.expander("📖 Xem nhanh cơ chế Phễu lọc (Bước 2 ➔ Bước 3 & 4 Lưới)", expanded=False):
+    st.markdown("**A. Các cửa lọc sơ loại (Phễu lọc)**")
+    s1, s2, s3, s4 = st.columns(4)
+    s1.markdown("**Bước 2A: Bề mặt**\n- Lọc ngay trên số liệu Leaderboard\n- Yêu cầu PnL ≥ `$1,000` & P/V ≥ `1.0%`\n- Loại ví rác / wash-trade trước khi gọi API sâu")
+    s2.markdown("**Bước 2B: Thăm dò**\n- Quét nhanh Positions & ngày đánh gần nhất\n- Đủ mẫu `60–4,000` kèo, hoạt động gần đây\n- Loại ví ít mẫu, bot spam hoặc ví đã nghỉ")
+    s3.markdown("**Bước 3A: Sàng âm ROI**\n- Cộng nhanh Net PnL các kèo đã đóng\n- Nếu sổ cái thực tế ≤ `$0` thì loại ngay\n- Tiết kiệm băng thông, không kéo Activity")
+    s4.markdown("**Bước 3B: Kiểm toán 4 Lưới**\n- Kéo Activity ghép sổ cái đầy đủ\n- Chấm điểm độc lập 4 Lưới bên dưới\n- Chỉ giữ ví đạt `4/4` (Chuẩn) hoặc `3/4` (Sát chuẩn)")
+
+    st.divider()
+    st.markdown("**B. Chi tiết 4 Lưới Lọc ở Bước 3B**")
     g1, g2, g3, g4 = st.columns(4)
     g1.markdown("**1. Timing & Quy mô**\n- Chặn đánh Live / sát giờ\n- Loại ví lệnh bé khó nhân size\n- Đủ mẫu khớp Activity")
     g2.markdown("**2. Diamond Hands**\n- Giữ đáo hạn REDEEM ≥ 75–80%\n- Không lướt sóng bán non\n- Tránh phụ thuộc tốc độ khớp lệnh")
