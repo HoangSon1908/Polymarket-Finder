@@ -43,10 +43,10 @@ CATEGORY_OPTIONS: dict[str, str] = {
 }
 
 RANGE_OPTIONS: dict[str, str] = {
-    "Today (24h)": "day",
-    "Weekly (7d)": "week",
-    "Monthly (30d)": "month",
-    "All Time": "all",
+    "Today (24h)": "DAY",
+    "Weekly (7d)": "WEEK",
+    "Monthly (30d)": "MONTH",
+    "All Time": "ALL",
 }
 
 # Khóa cứng bậc tự do tham số (Degrees-of-Freedom Constraints) tránh p-hacking
@@ -147,11 +147,15 @@ def fetch_v2_cursor(
     max_pages: int = 10,
     stop_cid_cap: int | None = None,
     max_items: int | None = None,
+    err_out: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Kéo dữ liệu chuẩn Polymarket Data API v2 (100% Cursor-only, không dùng offset/v1)."""
+    """Kéo dữ liệu chuẩn Polymarket Data API v2 (100% Cursor-only)."""
     sess = get_http_session()
     params = dict(base_params)
-    anchor_keys = [k for k in ("user", "status", "category", "time_period", "order_by") if k in params]
+    anchor_keys = [
+        k for k in ("user", "status", "category", "timePeriod", "time_period", "orderBy", "order_by")
+        if k in params
+    ]
     rows: list[dict[str, Any]] = []
     seen_cursors: set[str] = set()
     seen_cids: set[str] = set()
@@ -159,19 +163,30 @@ def fetch_v2_cursor(
 
     for _ in range(max_pages):
         payload = None
+        last_err = ""
         for attempt in range(3):
             try:
                 resp = sess.get(endpoint, params=params, timeout=12)
                 if resp.status_code == 429:
+                    last_err = "HTTP 429 Rate Limit"
                     time.sleep(0.8 * (attempt + 1))
                     continue
-                resp.raise_for_status()
+                if not resp.ok:
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:180]}"
+                    if resp.status_code in (400, 404, 422):
+                        break
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
                 payload = resp.json()
                 break
-            except Exception:
+            except Exception as exc:
+                last_err = str(exc)
                 if attempt < 2:
                     time.sleep(0.4 * (attempt + 1))
+
         if payload is None:
+            if err_out is not None and last_err:
+                err_out.append(last_err)
             break
 
         batch = payload.get("data") if isinstance(payload, dict) else payload
@@ -206,28 +221,47 @@ def fetch_v2_cursor(
     return rows, capped
 
 
-# ======================== BƯỚC 1: LEADERBOARD V2 ========================
-def step1_fetch_leaderboard(category: str, time_period: str, order_by: str, top_n: int) -> pd.DataFrame:
+def step1_fetch_leaderboard(category: str, time_period: str, order_by: str, top_n: int) -> tuple[pd.DataFrame, str]:
     page_lim = min(20, top_n)
+    max_p = max(1, math.ceil(top_n / page_lim)) + 1
+    errs: list[str] = []
+
+    # Ưu tiên tham số camelCase (timePeriod / orderBy) theo đúng /v2/leaderboard thực tế
     raw, _ = fetch_v2_cursor(
         LEADERBOARD_URL,
-        {"category": category, "time_period": time_period, "order_by": order_by, "limit": page_lim},
-        max_pages=max(1, math.ceil(top_n / page_lim)) + 1,
+        {"category": category, "timePeriod": time_period, "orderBy": order_by, "limit": page_lim},
+        max_pages=max_p,
         max_items=top_n,
+        err_out=errs,
     )
+    # Nếu endpoint đổi sang snake_case thì thử lại 1 lần
     if not raw:
-        return pd.DataFrame()
+        raw, _ = fetch_v2_cursor(
+            LEADERBOARD_URL,
+            {"category": category, "time_period": time_period.lower(), "order_by": order_by, "limit": page_lim},
+            max_pages=max_p,
+            max_items=top_n,
+            err_out=errs,
+        )
+
+    if not raw:
+        return pd.DataFrame(), " | ".join(errs) if errs else "API trả về danh sách rỗng."
 
     rows, seen = [], set()
     for idx, item in enumerate(raw, start=1):
-        wallet = str(item.get("proxy_wallet") or item.get("user") or "").strip().lower()
+        wallet = str(
+            item.get("proxy_wallet") or item.get("proxyWallet") or item.get("user") or ""
+        ).strip().lower()
         if not EVM_ADDR_RE.match(wallet) or wallet in seen:
             continue
         seen.add(wallet)
 
         pnl = sf(item.get("pnl"))
         vol = sf(item.get("vol") or item.get("volume"))
-        uname = str(item.get("user_name") or item.get("name") or "").strip() or f"{wallet[:6]}...{wallet[-4:]}"
+        uname = (
+            str(item.get("user_name") or item.get("userName") or item.get("name") or "").strip()
+            or f"{wallet[:6]}...{wallet[-4:]}"
+        )
         rows.append(
             {
                 "rank": int(sf(item.get("rank"), idx)),
@@ -239,8 +273,9 @@ def step1_fetch_leaderboard(category: str, time_period: str, order_by: str, top_
                 "profile_url": f"https://polymarket.com/profile/{wallet}",
             }
         )
-    return pd.DataFrame(rows).sort_values("rank").reset_index(drop=True) if rows else pd.DataFrame()
-
+    if not rows:
+        return pd.DataFrame(), f"Có {len(raw)} dòng nhưng không tìm thấy địa chỉ ví hợp lệ (keys: {list(raw[0].keys())[:8]})."
+    return pd.DataFrame(rows).sort_values("rank").reset_index(drop=True), ""
 
 # ======================== BƯỚC 2: THĂM DÒ & CACHE POSITIONS ========================
 def _probe_wallet(wallet: str, max_settled_cap: int, max_dead_cap: int) -> dict[str, Any]:
@@ -708,10 +743,10 @@ if run_btn:
     t0 = time.perf_counter()
     pbar = st.progress(0.05, text=f"⏳ Bước 1: Kéo Top {int(top_n)} ({cat_code} • {rng_code.upper()})...")
 
-    df_s1 = step1_fetch_leaderboard(cat_code, rng_code, order_by, int(top_n))
+    df_s1, s1_err = step1_fetch_leaderboard(cat_code, rng_code, order_by, int(top_n))
     if df_s1.empty:
         pbar.empty()
-        st.error("Không thu thập được dữ liệu Leaderboard từ Data API v2.")
+        st.error(f"Không thu thập được dữ liệu Leaderboard từ Data API v2. Chi tiết: {s1_err}")
     else:
         def cb_s2(d: int, tot: int):
             pbar.progress(min(0.55, 0.10 + 0.45 * d / max(1, tot)), text=f"⏳ Bước 2: Thăm dò vị thế {d}/{tot} ví...")
