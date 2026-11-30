@@ -249,8 +249,12 @@ def step1_fetch_leaderboard(category: str, time_period: str, order_by: str, top_
 
     rows, seen = [], set()
     for idx, item in enumerate(raw, start=1):
-        wallet = str(
-            item.get("proxy_wallet") or item.get("proxyWallet") or item.get("user") or ""
+            wallet = str(
+            item.get("user_id")
+            or item.get("proxy_wallet")
+            or item.get("proxyWallet")
+            or item.get("user")
+            or ""
         ).strip().lower()
         if not EVM_ADDR_RE.match(wallet) or wallet in seen:
             continue
