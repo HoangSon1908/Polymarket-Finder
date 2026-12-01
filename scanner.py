@@ -15,7 +15,7 @@ from urllib3.util.retry import Retry
 import streamlit as st
 
 st.set_page_config(
-    page_title="Polymarket Pro Wallet Finder v7.0",
+    page_title="Polymarket Pro Wallet Finder v7.1",
     page_icon="📡",
     layout="wide",
 )
@@ -35,18 +35,19 @@ EULER_GAMMA = 0.5772156649
 AUDIT_WINDOW_DAYS = 180
 SETTLED_STATUSES = ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST", "MERGEABLE")
 
+# Chuẩn chữ thường của Data API v2 /v2/leaderboard
 CATEGORY_OPTIONS: dict[str, str] = {
-    "Weather (Thời tiết & Nhiệt độ)": "WEATHER",
-    "Esports (CS2, Dota 2, LoL...)": "ESPORTS",
-    "Sports (NBA, Tennis, Bóng đá...)": "SPORTS",
-    "Politics (Chính trị & Bầu cử)": "POLITICS",
-    "Crypto (Tiền mã hóa)": "CRYPTO",
-    "Finance (Chỉ số, Cổ phiếu, Vàng)": "FINANCE",
-    "Economics (Fed, CPI, GDP)": "ECONOMICS",
-    "Culture (Văn hóa & Giải trí)": "CULTURE",
-    "Mentions (Từ khóa & Phát ngôn)": "MENTIONS",
-    "Tech (Công nghệ & AI)": "TECH",
-    "All Categories (Toàn sàn)": "OVERALL",
+    "Weather (Thời tiết & Nhiệt độ)": "weather",
+    "Esports (CS2, Dota 2, LoL...)": "esports",
+    "Sports (NBA, Tennis, Bóng đá...)": "sports",
+    "Politics (Chính trị & Bầu cử)": "politics",
+    "Crypto (Tiền mã hóa)": "crypto",
+    "Finance (Chỉ số, Cổ phiếu, Vàng)": "finance",
+    "Economics (Fed, CPI, GDP)": "economics",
+    "Culture (Văn hóa & Giải trí)": "culture",
+    "Mentions (Từ khóa & Phát ngôn)": "mentions",
+    "Tech (Công nghệ & AI)": "tech",
+    "All Categories (Toàn sàn)": "overall",
 }
 
 RANGE_OPTIONS: dict[str, str] = {
@@ -58,11 +59,10 @@ RANGE_OPTIONS: dict[str, str] = {
 
 # Tách sàn vốn trung vị theo độ dày thanh khoản từng Category
 CATEGORY_MIN_MED_POS: dict[str, tuple[float, float]] = {
-    # category: (Chuẩn Copy-Trade, Nới lỏng Săn Gem)
-    "WEATHER": (40.0, 25.0),
-    "MENTIONS": (100.0, 50.0),
-    "CULTURE": (100.0, 50.0),
-    "ECONOMICS": (150.0, 75.0),
+    "weather": (40.0, 25.0),
+    "mentions": (100.0, 50.0),
+    "culture": (100.0, 50.0),
+    "economics": (150.0, 75.0),
 }
 
 # Khóa cứng bậc tự do tham số (Anti-Overfit Presets)
@@ -147,7 +147,7 @@ def get_http_session() -> requests.Session:
         )
         adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=retry_cfg)
         sess.mount("https://", adapter)
-        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Wallet-Finder/7.0"})
+        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Wallet-Finder/7.1"})
         _THREAD_LOCAL.session = sess
     return sess
 
@@ -203,10 +203,10 @@ def fetch_v2_cursor(
     max_items: int | None = None,
     stop_before_ts: float | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Kéo dữ liệu chuẩn Polymarket Data API v2 (100% Cursor-only, dừng sớm theo timestamp)."""
+    """Kéo dữ liệu chuẩn Polymarket Data API v2 (Cursor-only, dừng sớm theo timestamp)."""
     sess = get_http_session()
     params = dict(base_params)
-    anchor_keys = [k for k in ("user", "status", "category", "time_period", "order_by") if k in params]
+    anchor_keys = [k for k in ("user", "status") if k in params]
     rows: list[dict[str, Any]] = []
     seen_cursors: set[str] = set()
     capped = False
@@ -260,27 +260,52 @@ def fetch_v2_cursor(
     return rows, capped
 
 
-# ======================== BƯỚC 1: LEADERBOARD V2 ========================
-def step1_fetch_leaderboard(category: str, time_period: str, order_by: str, top_n: int) -> pd.DataFrame:
-    page_lim = min(20, top_n)
-    raw, _ = fetch_v2_cursor(
-        LEADERBOARD_URL,
-        {"category": category, "time_period": time_period, "order_by": order_by, "limit": page_lim},
-        max_pages=max(1, math.ceil(top_n / page_lim)) + 1,
-        max_items=top_n,
-    )
+# ======================== BƯỚC 1: LEADERBOARD V2 (FIXED) ========================
+def step1_fetch_leaderboard(
+    category: str, time_period: str, sort_by: str, top_n: int
+) -> tuple[pd.DataFrame, str]:
+    """Gọi 1 request duy nhất tới /v2/leaderboard (hỗ trợ limit <= 1000) và báo rõ lỗi nếu hỏng."""
+    sess = get_http_session()
+    params = {
+        "category": category.lower(),
+        "time_period": time_period.lower(),
+        "sort_by": sort_by.upper(),
+        "limit": min(1000, int(top_n)),
+    }
+    try:
+        resp = sess.get(LEADERBOARD_URL, params=params, timeout=15)
+        if resp.status_code == 429:
+            time.sleep(1.5)
+            resp = sess.get(LEADERBOARD_URL, params=params, timeout=15)
+        if not resp.ok:
+            return pd.DataFrame(), f"HTTP {resp.status_code} từ `/v2/leaderboard`: {resp.text[:250]}"
+        payload = resp.json()
+    except Exception as exc:
+        return pd.DataFrame(), f"Lỗi kết nối `/v2/leaderboard`: {exc}"
+
+    raw = payload.get("data") if isinstance(payload, dict) else payload
     if not raw:
-        return pd.DataFrame()
+        return pd.DataFrame(), f"API trả về danh sách rỗng cho `{category}` / `{time_period}` / `{sort_by}`."
 
     rows, seen = [], set()
-    for idx, item in enumerate(raw, start=1):
-        wallet = str(item.get("proxy_wallet") or item.get("user") or "").strip().lower()
+    for idx, item in enumerate(raw[: int(top_n)], start=1):
+        wallet = str(
+            item.get("user_id")
+            or item.get("proxy_wallet")
+            or item.get("proxyWallet")
+            or item.get("user")
+            or ""
+        ).strip().lower()
         if not EVM_ADDR_RE.match(wallet) or wallet in seen:
             continue
         seen.add(wallet)
+
         pnl = sf(item.get("pnl"))
-        vol = sf(item.get("vol") or item.get("volume"))
-        uname = str(item.get("user_name") or item.get("name") or "").strip() or f"{wallet[:6]}...{wallet[-4:]}"
+        vol = sf(item.get("volume") or item.get("vol"))
+        uname = (
+            str(item.get("user_name") or item.get("userName") or item.get("name") or "").strip()
+            or f"{wallet[:6]}...{wallet[-4:]}"
+        )
         rows.append(
             {
                 "rank": int(sf(item.get("rank"), idx)),
@@ -292,7 +317,12 @@ def step1_fetch_leaderboard(category: str, time_period: str, order_by: str, top_
                 "profile_url": f"https://polymarket.com/profile/{wallet}",
             }
         )
-    return pd.DataFrame(rows).sort_values("rank").reset_index(drop=True) if rows else pd.DataFrame()
+
+    if not rows:
+        sample_keys = list(raw[0].keys()) if isinstance(raw[0], dict) else []
+        return pd.DataFrame(), f"Không đọc được địa chỉ ví 0x... (các trường API trả về: `{sample_keys}`)."
+
+    return pd.DataFrame(rows).sort_values("rank").reset_index(drop=True), ""
 
 
 # ======================== BƯỚC 2: ROLLING 30D PROBE & CACHE ========================
@@ -326,7 +356,6 @@ def _probe_wallet(wallet: str, cfg: dict[str, Any]) -> dict[str, Any]:
         if str(a.get("type") or "").upper() == "TRADE" and str(a.get("side") or "").upper() == "BUY":
             buys_30d += 1
 
-    # Chặn nhanh trước khi tốn API kéo Positions nếu là Bot HFT hoặc ví ngủ đông
     if days_since_last is None or days_since_last > float(cfg["max_inactive_days"]):
         return {
             "days_since_last": days_since_last,
@@ -353,7 +382,7 @@ def _probe_wallet(wallet: str, cfg: dict[str, Any]) -> dict[str, Any]:
             "early_reject": f"Bot/HFT 30 ngày ({len(cids_30d)} mkts, {buys_30d} buys{'+' if act_capped else ''})",
         }
 
-    # 2. Kéo Positions cửa sổ 180 ngày (giới hạn số trang mỗi status -> không nghẽn với ví kỳ cựu)
+    # 2. Kéo Positions cửa sổ 180 ngày
     max_p = int(cfg["max_pos_pages_per_status"])
     raw_pos: list[dict[str, Any]] = []
     for st_name in (*SETTLED_STATUSES, "OPEN"):
@@ -505,7 +534,6 @@ def _build_ledger(raw_pos: list[dict[str, Any]], raw_act: list[dict[str, Any]]) 
             or (act.get("first_ts") if act.get("first_ts", 0.0) > 0 else None)
         )
 
-        # Cắt cửa sổ 180 ngày trên vị thế đã đóng (giữ toàn bộ OPEN để kiểm soát rủi ro gồng lỗ)
         if status != "OPEN" and pos_ts is not None and pos_ts < cutoff_audit:
             continue
 
@@ -580,7 +608,6 @@ def _evaluate_4_pillars(pos_df: pd.DataFrame, cfg: dict[str, Any], top_n_scanned
     tot_pnl = float(settled["total_pnl"].sum())
     open_pnl = float(open_df["total_pnl"].sum()) if not open_df.empty else 0.0
 
-    # Gom theo condition_id cho kiểm định thống kê & N_eff (chống nhân đôi kèo cùng sự kiện)
     cond_df = (
         settled.groupby("condition_id", dropna=False)
         .agg(
@@ -593,11 +620,9 @@ def _evaluate_4_pillars(pos_df: pd.DataFrame, cfg: dict[str, Any], top_n_scanned
         .reset_index()
     )
 
-    # 1. Effective Sample Size (Kish's N_eff)
     c_arr = cond_df["cost"].values
     n_eff = float((c_arr.sum() ** 2) / np.sum(c_arr ** 2)) if np.sum(c_arr ** 2) > 0 else 0.0
 
-    # 2. Active Months (>= min_trades_per_month kèo/tháng) & Tỷ lệ tháng dương
     valid_m = cond_df[cond_df["month"] != "Unknown"]
     m_agg = valid_m.groupby("month").agg(n=("pnl", "count"), pnl=("pnl", "sum"))
     active_m_df = m_agg[m_agg["n"] >= int(cfg["min_trades_per_month"])]
@@ -605,7 +630,6 @@ def _evaluate_4_pillars(pos_df: pd.DataFrame, cfg: dict[str, Any], top_n_scanned
     pos_months = int((active_m_df["pnl"] > 0).sum()) if active_months > 0 else 0
     pos_month_ratio = (pos_months / active_months) if active_months > 0 else 0.0
 
-    # 3. Chronological Split (50% đầu vs 50% cuối) chống đường PnL hình sin
     ts_cond = cond_df.dropna(subset=["event_ts"]).sort_values("event_ts")
     if len(ts_cond) >= 20:
         mid = len(ts_cond) // 2
@@ -751,7 +775,6 @@ def step3_audit_pipeline(
     if df_s2.empty:
         return pd.DataFrame(), [], 0
 
-    # Bước 3A: Sàng nhanh âm ROI trên Positions cache (không tốn API Activity)
     need_3b, skipped_3a = [], []
     for _, row in df_s2.iterrows():
         w = row["wallet"]
@@ -767,7 +790,6 @@ def step3_audit_pipeline(
         else:
             need_3b.append(row)
 
-    # Bước 3B: Kéo Activity đa luồng cho các ví qua 3A (tối đa max_act_pages)
     to_fetch_act = [r["wallet"] for r in need_3b if r["wallet"] not in act_cache]
     done = len(need_3b) - len(to_fetch_act)
     if to_fetch_act:
@@ -824,7 +846,6 @@ def step3_audit_pipeline(
 
     cand_df = pd.DataFrame(candidates)
     if not cand_df.empty:
-        # Ưu tiên tuyệt đối: Số lưới đạt -> Deflated Z-score -> Độ bền tháng dương (không xếp theo ROI)
         cand_df = cand_df.sort_values(["_gates", "_z_def", "_pmr"], ascending=[False, False, False]).reset_index(drop=True)
     return cand_df, skipped_3a + skipped_3b, len(skipped_3a)
 
@@ -835,7 +856,7 @@ for k, v in [("wallet_cache", {}), ("act_cache", {}), ("scan_pack", None)]:
         st.session_state[k] = v
 
 with st.sidebar:
-    st.header("🔒 Chế Độ Lọc (v7.0 Anti-Overfit)")
+    st.header("🔒 Chế Độ Lọc (v7.1 Anti-Overfit)")
     preset_name = st.radio("Bộ luật khóa cứng:", options=list(STRATEGY_PRESETS.keys()), index=0)
 
     c_preview = STRATEGY_PRESETS[preset_name]
@@ -862,13 +883,13 @@ with st.sidebar:
 
 
 # ======================== MAIN DASHBOARD ========================
-st.title("📡 Polymarket Pro Wallet Finder v7.0")
+st.title("📡 Polymarket Pro Wallet Finder v7.1")
 st.caption("Ưu tiên **True Edge (Deflated Z)** & **Độ bền đường PnL** • Bỏ trần tổng 4,000 kèo, thay bằng **Rolling 30d Bot Cap + Cửa sổ 180 ngày**.")
 
 c1, c2, c3, c4, c5 = st.columns([2.2, 1.2, 1.0, 0.9, 1.5])
 cat_lbl = c1.selectbox("Category", options=list(CATEGORY_OPTIONS.keys()), index=0)
 rng_lbl = c2.selectbox("Range", options=list(RANGE_OPTIONS.keys()), index=2)
-order_by = c3.selectbox("Xếp hạng", options=["PNL", "VOL"], index=0)
+sort_by = c3.selectbox("Xếp hạng", options=["PNL", "VOLUME"], index=0)
 top_n = c4.number_input("Top N", min_value=10, max_value=100, value=50, step=10)
 c5.markdown("<div style='height: 28px'></div>", unsafe_allow_html=True)
 run_btn = c5.button("🚀 QUÉT LEADERBOARD", type="primary", use_container_width=True)
@@ -880,16 +901,16 @@ e_max_z_disp = expected_max_z_h0(int(top_n))
 
 st.info(
     f"📐 **Hiệu chỉnh Selection Bias (Top {int(top_n)} ví):** Kỳ vọng ăn may `E[max Z | H0] = {e_max_z_disp:.2f}` "
-    f"• Sàn vốn trung vị áp dụng cho **{cat_code}**: **≥ ${active_cfg['min_med_pos_usdc']:,.0f}**."
+    f"• Sàn vốn trung vị áp dụng cho **{cat_code.upper()}**: **≥ ${active_cfg['min_med_pos_usdc']:,.0f}**."
 )
 
 if run_btn:
     t0 = time.perf_counter()
-    pbar = st.progress(0.05, text=f"⏳ Bước 1: Kéo Top {int(top_n)} ({cat_code} • {rng_code.upper()})...")
-    df_s1 = step1_fetch_leaderboard(cat_code, rng_code, order_by, int(top_n))
-    if df_s1.empty:
+    pbar = st.progress(0.05, text=f"⏳ Bước 1: Kéo Top {int(top_n)} ({cat_code.upper()} • {rng_code.upper()})...")
+    df_s1, lb_err = step1_fetch_leaderboard(cat_code, rng_code, sort_by, int(top_n))
+    if lb_err or df_s1.empty:
         pbar.empty()
-        st.error("Không thu thập được dữ liệu Leaderboard từ Data API v2.")
+        st.error(f"Không thu thập được dữ liệu Leaderboard: {lb_err}")
     else:
         def cb_s2(d: int, tot: int):
             pbar.progress(min(0.55, 0.10 + 0.45 * d / max(1, tot)), text=f"⏳ Bước 2: Rolling 30d & Positions {d}/{tot} ví...")
@@ -908,7 +929,7 @@ if run_btn:
             "cand_df": cand_df,
             "skipped_df": pd.DataFrame(skip_s2 + skip_s3),
             "meta": {
-                "cat": cat_code,
+                "cat": cat_code.upper(),
                 "rng": rng_code.upper(),
                 "total_lb": len(df_s1),
                 "drop_s2": len(skip_s2),
@@ -935,7 +956,7 @@ if pack:
     m4.metric("⏱️ Thời gian", f"{m['elapsed']}s", m["scanned_at"])
 
     st.caption(
-        f"**Phễu lọc v7.0:** Tổng LB `{m['total_lb']}` ➔ "
+        f"**Phễu lọc v7.1:** Tổng LB `{m['total_lb']}` ➔ "
         f"Rớt Bước 2 (P/V, Rolling 30d Bot) `-{m['drop_s2']}` ➔ "
         f"Rớt 3A âm ROI 180d `-{m['drop_3a']}` ➔ "
         f"Rớt 4 Lưới `-{m['drop_3b']}` ➔ "
