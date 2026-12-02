@@ -1,7 +1,6 @@
 import asyncio
 import json
 import math
-import os
 import re
 import sqlite3
 import time
@@ -28,7 +27,7 @@ ACTIVITY_URL = f"{BASE_V2_URL}/activity"
 
 CACHE_DB_PATH = "wallet_finder_v8_cache.sqlite"
 CACHE_TTL_SEC = 12 * 3600  # 12 giờ
-DEFAULT_CONCURRENCY = 28   # An toàn trước HTTP 429 nhưng đủ nhanh >10x
+DEFAULT_CONCURRENCY = 25   # Cân bằng tốc độ >10x và an toàn trước HTTP 429
 
 VN_TZ = timezone(timedelta(hours=7))
 EVM_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
@@ -225,24 +224,33 @@ async def _get_json_v2(
     url: str,
     params: dict[str, Any],
     max_retries: int = 4,
+    err_sink: list[str] | None = None,
 ) -> dict[str, Any] | list[Any] | None:
-    """Gọi GET bất đồng bộ có Semaphore + tự động backoff khi gặp 429/5xx."""
+    """Gọi GET bất đồng bộ có Semaphore, tự backoff 429/5xx và ghi nhận rõ mã lỗi."""
+    clean_params = {k: str(v) for k, v in params.items() if v is not None}
+    last_err = ""
     for attempt in range(max_retries):
         async with sem:
             try:
-                async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=18)) as resp:
+                async with session.get(url, params=clean_params, timeout=aiohttp.ClientTimeout(total=18)) as resp:
                     if resp.status == 429:
-                        wait = min(4.0, 0.8 * (2 ** attempt))
-                        await asyncio.sleep(wait)
+                        last_err = "HTTP 429 (Rate Limit)"
+                        await asyncio.sleep(min(4.0, 0.8 * (2 ** attempt)))
                         continue
                     if resp.status >= 500:
+                        last_err = f"HTTP {resp.status} (Server Error)"
                         await asyncio.sleep(0.5 * (attempt + 1))
                         continue
                     if resp.status != 200:
-                        return None
+                        body = (await resp.text())[:180].strip()
+                        last_err = f"HTTP {resp.status}: {body}"
+                        break
                     return await resp.json(content_type=None)
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
                 await asyncio.sleep(0.4 * (attempt + 1))
+    if err_sink is not None and last_err:
+        err_sink.append(last_err)
     return None
 
 
@@ -253,6 +261,7 @@ async def fetch_v2_cursor_async(
     base_params: dict[str, Any],
     max_pages: int = 10,
     max_items: int | None = None,
+    err_sink: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Kéo dữ liệu chuẩn Polymarket Data API v2 (100% Cursor-only, tuyệt đối không dùng offset)."""
     params = dict(base_params)
@@ -262,7 +271,7 @@ async def fetch_v2_cursor_async(
     has_more_left = False
 
     for _ in range(max_pages):
-        payload = await _get_json_v2(session, sem, endpoint, params)
+        payload = await _get_json_v2(session, sem, endpoint, params, err_sink=err_sink)
         if payload is None:
             break
 
@@ -304,8 +313,8 @@ async def step1_fetch_leaderboard_async(
     order_by: str,
     top_n: int,
     include_vol_merge: bool,
-) -> pd.DataFrame:
-    """Kéo Top N (lên tới 1,000 ví) qua /v2/leaderboard, hỗ trợ gộp chéo Month + All & PNL + VOL."""
+) -> tuple[pd.DataFrame, str]:
+    """Kéo Top N qua /v2/leaderboard với page_lim khóa trần <= 20 đúng chuẩn v6.0/v7.0."""
     slices: list[tuple[str, str]] = []
     periods = ["month", "all"] if rng_code == "CROSS_MA" else [rng_code]
     orders = ["PNL", "VOL"] if include_vol_merge else [order_by]
@@ -313,10 +322,11 @@ async def step1_fetch_leaderboard_async(
         for o in orders:
             slices.append((p, o))
 
-    per_slice_n = top_n if len(slices) == 1 else max(50, int(math.ceil(top_n * 0.7)))
-    page_lim = min(50, per_slice_n)
-    max_pages = max(1, math.ceil(per_slice_n / 20)) + 2  # Dự phòng nếu API trả 20/trang
+    per_slice_n = top_n if len(slices) == 1 else max(40, int(math.ceil(top_n * 0.7)))
+    page_lim = min(20, per_slice_n)  # Khóa trần 20 tránh lỗi HTTP 400 từ /v2/leaderboard
+    max_pages = max(1, math.ceil(per_slice_n / page_lim)) + 1
 
+    err_sink: list[str] = []
     tasks = [
         fetch_v2_cursor_async(
             session,
@@ -325,6 +335,7 @@ async def step1_fetch_leaderboard_async(
             {"category": category, "time_period": p, "order_by": o, "limit": page_lim},
             max_pages=max_pages,
             max_items=per_slice_n,
+            err_sink=err_sink,
         )
         for p, o in slices
     ]
@@ -356,9 +367,10 @@ async def step1_fetch_leaderboard_async(
                 }
 
     if not wallet_map:
-        return pd.DataFrame()
+        err_detail = err_sink[0] if err_sink else "API trả về danh sách rỗng."
+        return pd.DataFrame(), err_detail
     df = pd.DataFrame(wallet_map.values()).sort_values(["rank", "pnl_usdc"], ascending=[True, False])
-    return df.head(top_n).reset_index(drop=True)
+    return df.head(top_n).reset_index(drop=True), ""
 
 
 # ======================== LEDGER BUILDER & 4 PILLARS ========================
@@ -502,7 +514,14 @@ def _evaluate_4_pillars(
     settled = pos_df[pos_df["status"] != "OPEN"].copy()
     open_df = pos_df[pos_df["status"] == "OPEN"].copy()
     if settled.empty:
-        return {"gates": 0, "verdict": "❌ KHÔNG CÓ KÈO ĐÓNG", "flags": "Chưa có vị thế đã đóng", "z_score": 0.0, "deflated_z": -evt_max_z}
+        return {
+            "gates": 0,
+            "verdict": "❌ KHÔNG CÓ KÈO ĐÓNG",
+            "maturity": "🌱 Rising (?T)",
+            "flags": "Chưa có vị thế đã đóng",
+            "z_score": 0.0,
+            "deflated_z": -evt_max_z,
+        }
 
     now_ts = time.time()
     min_size_req = float(cfg["min_med_pos_weather"] if cat_code == "WEATHER" else cfg["min_med_pos_other"])
@@ -559,13 +578,11 @@ def _evaluate_4_pillars(
     tot_pnl = float(settled["total_pnl"].sum())
     roi_pct = (tot_pnl / tot_cost * 100.0) if tot_cost > 0 else 0.0
 
-    # Capital-weighted True Edge = (Actual Payout / Cost - 1) * avg_p ~ WR_weighted - AvgP_weighted
     p_clip = settled["avg_price"].clip(0.02, 0.98)
     w_entry = float((p_clip * settled["true_cost"]).sum() / max(tot_cost, 1.0)) * 100.0
     w_wr = float((settled["real_win"].astype(float) * settled["true_cost"]).sum() / max(tot_cost, 1.0)) * 100.0
     cap_edge = w_wr - w_entry
 
-    # Z-score gom cụm theo condition_id
     settled["_std_row"] = settled["true_cost"].clip(lower=0.0) * np.sqrt((1.0 - p_clip) / p_clip)
     grp_cid = settled.groupby("condition_id", dropna=False).agg(pnl=("total_pnl", "sum"), std=("_std_row", "sum"))
     denom = float(np.sqrt((grp_cid["std"] ** 2).sum()))
@@ -711,13 +728,16 @@ async def _tier3_deep_fetch(
     tasks = []
     task_labels = []
 
-    # Chỉ kéo tiếp các status có has_more=True ở Tầng 2; luôn kéo OPEN song song
     for st_name in ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST"):
         if t2_snap.get(st_name, {}).get("has_more", False):
             tasks.append(
                 fetch_v2_cursor_async(
-                    session, sem, POSITIONS_URL, {"user": wallet, "status": st_name, "limit": 500},
-                    max_pages=max_pos_pages, max_items=max_markets,
+                    session,
+                    sem,
+                    POSITIONS_URL,
+                    {"user": wallet, "status": st_name, "limit": 500},
+                    max_pages=max_pos_pages,
+                    max_items=max_markets,
                 )
             )
             task_labels.append(st_name)
@@ -779,11 +799,11 @@ async def run_finder_v8_async(
     async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
         # ---- BƯỚC 1: LEADERBOARD ----
         progress_cb(0.05, f"⏳ Bước 1: Kéo Top {top_n} Leaderboard ({cat_code} • {rng_code})...")
-        df_lb = await step1_fetch_leaderboard_async(
+        df_lb, lb_err = await step1_fetch_leaderboard_async(
             session, sem, cat_code, rng_code, order_by, top_n, include_vol_merge
         )
         if df_lb.empty:
-            return {"error": "Không kéo được dữ liệu Leaderboard từ Data API v2."}
+            return {"error": f"Không kéo được Leaderboard từ Data API v2 ({lb_err})."}
 
         total_lb = len(df_lb)
         z_min_dyn, evt_max_z = calc_dynamic_z_min(total_lb, strict=bool(cfg["z_strict"]))
@@ -793,9 +813,21 @@ async def run_finder_v8_async(
         s1_pass: list[dict[str, Any]] = []
         for row in df_lb.to_dict("records"):
             if row["pnl_usdc"] < cfg["min_net_pnl"]:
-                skipped.append({**row, "gate": "Bước 1: Bề mặt", "reason": f"PnL ${row['pnl_usdc']:,.0f} < ${cfg['min_net_pnl']:,.0f}"})
+                skipped.append(
+                    {
+                        **row,
+                        "gate": "Bước 1: Bề mặt",
+                        "reason": f"PnL ${row['pnl_usdc']:,.0f} < ${cfg['min_net_pnl']:,.0f}",
+                    }
+                )
             elif row["pnl_to_ui_vol_pct"] < cfg["min_pv_pct"]:
-                skipped.append({**row, "gate": "Bước 1: Bề mặt", "reason": f"P/V {row['pnl_to_ui_vol_pct']:.1f}% < {cfg['min_pv_pct']:.1f}%"})
+                skipped.append(
+                    {
+                        **row,
+                        "gate": "Bước 1: Bề mặt",
+                        "reason": f"P/V {row['pnl_to_ui_vol_pct']:.1f}% < {cfg['min_pv_pct']:.1f}%",
+                    }
+                )
             else:
                 s1_pass.append(row)
 
@@ -810,13 +842,13 @@ async def run_finder_v8_async(
         cache_writes: list[tuple[str, Any]] = []
         t1_pass: list[dict[str, Any]] = []
         now_ts = time.time()
-        quick_zs_floor = max(35.0, float(cfg["min_zero_sell_pct"]) - 20.0)  # Đệm an toàn 20%
+        quick_zs_floor = max(35.0, float(cfg["min_zero_sell_pct"]) - 20.0)
 
         t1_map = {w: (acts, from_c) for w, acts, from_c in t1_results}
         for row in s1_pass:
             w = row["wallet"]
             acts, from_c = t1_map[w]
-            if not from_c:
+            if not from_c and acts:
                 cache_writes.append((f"t1_act:{w}", acts))
 
             ts_list = [to_epoch(a.get("timestamp") or a.get("created_at")) for a in acts]
@@ -827,7 +859,13 @@ async def run_finder_v8_async(
 
             days_inactive = max(0.0, (now_ts - max(valid_ts)) / 86400.0)
             if days_inactive > cfg["max_inactive_days"]:
-                skipped.append({**row, "gate": "Tầng 1: Độ tươi", "reason": f"Ngừng đánh {days_inactive:.1f}d > {cfg['max_inactive_days']:.0f}d"})
+                skipped.append(
+                    {
+                        **row,
+                        "gate": "Tầng 1: Độ tươi",
+                        "reason": f"Ngừng đánh {days_inactive:.1f}d > {cfg['max_inactive_days']:.0f}d",
+                    }
+                )
                 continue
 
             # Kiểm tra nhanh tỷ lệ Zero-Sell theo condition_id trên 100 activity gần nhất
@@ -843,7 +881,13 @@ async def run_finder_v8_async(
             if len(cid_sells) >= 10:
                 q_zs = sum(1 for v in cid_sells.values() if v == 0) / len(cid_sells) * 100.0
                 if q_zs < quick_zs_floor:
-                    skipped.append({**row, "gate": "Tầng 1: Bán sớm", "reason": f"Quick Zero-Sell {q_zs:.0f}% < {quick_zs_floor:.0f}% (Lướt sóng)"})
+                    skipped.append(
+                        {
+                            **row,
+                            "gate": "Tầng 1: Bán sớm",
+                            "reason": f"Quick Zero-Sell {q_zs:.0f}% < {quick_zs_floor:.0f}% (Lướt sóng)",
+                        }
+                    )
                     continue
 
             t1_pass.append(row)
@@ -871,13 +915,25 @@ async def run_finder_v8_async(
             any_more = any(snap.get(k, {}).get("has_more", False) for k in ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST"))
 
             if not any_more and len(all_snap_rows) < cfg["min_markets"]:
-                skipped.append({**row, "gate": "Tầng 2: Cỡ mẫu", "reason": f"Chỉ có {len(all_snap_rows)} < {cfg['min_markets']} kèo đóng"})
+                skipped.append(
+                    {
+                        **row,
+                        "gate": "Tầng 2: Cỡ mẫu",
+                        "reason": f"Chỉ có {len(all_snap_rows)} < {cfg['min_markets']} kèo đóng",
+                    }
+                )
                 continue
 
             if not any_more:
                 quick_pnl = sum(sf(p.get("realized_pnl")) + sf(p.get("unrealized_pnl")) for p in all_snap_rows)
                 if quick_pnl <= 0:
-                    skipped.append({**row, "gate": "Tầng 2: Âm ROI", "reason": f"Net PnL sổ cái ${quick_pnl:+,.0f} ≤ 0"})
+                    skipped.append(
+                        {
+                            **row,
+                            "gate": "Tầng 2: Âm ROI",
+                            "reason": f"Net PnL sổ cái ${quick_pnl:+,.0f} ≤ 0",
+                        }
+                    )
                     continue
 
             t2_pass.append(row)
@@ -889,8 +945,13 @@ async def run_finder_v8_async(
         t3_results = await asyncio.gather(
             *[
                 _tier3_deep_fetch(
-                    session, sem, cache, r["wallet"], t2_snaps[r["wallet"]],
-                    int(cfg["max_act_pages"]), int(cfg["max_markets"]),
+                    session,
+                    sem,
+                    cache,
+                    r["wallet"],
+                    t2_snaps[r["wallet"]],
+                    int(cfg["max_act_pages"]),
+                    int(cfg["max_markets"]),
                 )
                 for r in t2_pass
             ]
@@ -898,13 +959,12 @@ async def run_finder_v8_async(
 
         candidates: list[dict[str, Any]] = []
         for row, (w, full_pos, full_act, from_c) in zip(t2_pass, t3_results):
-            if not from_c:
+            if not from_c and full_pos:
                 cache_writes.append((f"t3_full:{w}", {"pos": full_pos, "act": full_act}))
 
             ledger = _build_ledger(full_pos, full_act)
             ev = _evaluate_4_pillars(ledger, cfg, cat_code, z_min_dyn, evt_max_z)
-            min_gates = 3 if cfg["allow_3_of_4"] else 3  # Luôn hiển thị 3/4 để soi, phân tầng rõ với 4/4
-            if ev["gates"] >= min_gates:
+            if ev["gates"] >= 3:
                 candidates.append(
                     {
                         "rank": row["rank"],
@@ -974,7 +1034,7 @@ with st.sidebar:
         max_value=45,
         value=DEFAULT_CONCURRENCY,
         step=5,
-        help="25–35 là tối ưu. Giảm xuống 15–20 nếu mạng hay gặp 429.",
+        help="20–30 là tối ưu. Giảm xuống 15–20 nếu mạng hay gặp 429.",
     )
 
     st.divider()
@@ -1001,16 +1061,36 @@ st.title("⚡ Polymarket Pro Wallet Finder v8.0 (Async Fail-Fast)")
 
 with st.expander("📖 Kiến trúc Phễu 3 Tầng & Z Động theo N (Chỉ đọc)", expanded=False):
     g1, g2, g3, g4 = st.columns(4)
-    g1.markdown("**1. Phễu Fail-Fast (>10x)**\n- Tầng 1: 1 call Activity diệt ví ngủ đông & lướt sóng\n- Tầng 2: Snapshot song song diệt âm ROI/ít kèo\n- Tầng 3: Chỉ tải sâu ~5–10% ví sống sót")
-    g2.markdown("**2. Z-Score Động theo N**\n- Tự tính nhiễu cực đại $\\mathbb{E}[\\max Z \\mid H_0]$\n- Quét càng sâu (Top 500–1,000), sàn Z tự nâng\n- Xếp hạng theo **Deflated Z**")
-    g3.markdown("**3. Giữ nguyên 2 chân Lưới 2**\n- Zero-Sell (theo số kèo) chặn lướt sóng\n- REDEEM PnL (theo $) chặn ăn tiền từ bán non\n- Đảm bảo 100% copy được kiểu Hold-to-Expiry")
-    g4.markdown("**4. Nhãn Mature / Rising**\n- Không bóp chết ví đang lên ở cửa Finder\n- Gắn nhãn `🏆 Mature`, `🌿 Growing`, `🌱 Rising`\n- Bắt buộc qua **Backtest Extractor** trước khi xuống tiền")
+    g1.markdown(
+        "**1. Phễu Fail-Fast (>10x)**\n"
+        "- Tầng 1: 1 call Activity diệt ví ngủ đông & lướt sóng\n"
+        "- Tầng 2: Snapshot song song diệt âm ROI/ít kèo\n"
+        "- Tầng 3: Chỉ tải sâu ~5–10% ví sống sót"
+    )
+    g2.markdown(
+        "**2. Z-Score Động theo N**\n"
+        "- Tự tính nhiễu cực đại $\\mathbb{E}[\\max Z \\mid H_0]$\n"
+        "- Quét càng sâu (Top 500–1,000), sàn Z tự nâng\n"
+        "- Xếp hạng theo **Deflated Z**"
+    )
+    g3.markdown(
+        "**3. Giữ nguyên 2 chân Lưới 2**\n"
+        "- Zero-Sell (theo số kèo) chặn lướt sóng\n"
+        "- REDEEM PnL (theo $) chặn ăn tiền từ bán non\n"
+        "- Đảm bảo 100% copy được kiểu Hold-to-Expiry"
+    )
+    g4.markdown(
+        "**4. Nhãn Mature / Rising**\n"
+        "- Không bóp chết ví đang lên ở cửa Finder\n"
+        "- Gắn nhãn `🏆 Mature`, `🌿 Growing`, `🌱 Rising`\n"
+        "- Bắt buộc qua **Backtest Extractor** trước khi xuống tiền"
+    )
 
 c1, c2, c3, c4, c5, c6 = st.columns([2.0, 1.3, 0.9, 1.0, 1.1, 1.4])
 cat_lbl = c1.selectbox("Category", options=list(CATEGORY_OPTIONS.keys()), index=0)
 rng_lbl = c2.selectbox("Range", options=list(RANGE_OPTIONS.keys()), index=0)
 order_by = c3.selectbox("Xếp hạng", options=["PNL", "VOL"], index=0)
-top_n = c4.number_input("Top N", min_value=20, max_value=1000, value=300, step=50)
+top_n = c4.number_input("Top N", min_value=20, max_value=1000, value=200, step=50)
 merge_vol = c5.checkbox("Gộp PNL+VOL", value=False, help="Quét gộp cả bảng PNL và VOL để đỡ sót ví")
 c6.markdown("<div style='height: 28px'></div>", unsafe_allow_html=True)
 run_btn = c6.button("🚀 QUÉT ASYNC", type="primary", use_container_width=True)
