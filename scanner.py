@@ -314,7 +314,7 @@ def _extract_wallet_addr(item: dict[str, Any]) -> str:
     """Trích xuất địa chỉ 0x bất kể API trả về snake_case hay camelCase."""
     if not isinstance(item, dict):
         return ""
-    for k in ("proxy_wallet", "proxyWallet", "user", "wallet", "address", "trader", "userAddress"):
+    for k in ("user_id", "proxy_wallet", "proxyWallet", "user", "wallet", "address", "trader", "userAddress"):
         val = str(item.get(k) or "").strip().lower()
         if EVM_ADDR_RE.match(val):
             return val
