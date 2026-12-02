@@ -16,7 +16,7 @@ from requests.adapters import HTTPAdapter
 import streamlit as st
 
 st.set_page_config(
-    page_title="Polymarket Pro Wallet Finder (v8.2 Fast)",
+    page_title="Polymarket Pro Wallet Finder (v8.3 Fast)",
     page_icon="⚡",
     layout="wide",
 )
@@ -118,7 +118,7 @@ def get_http_session() -> requests.Session:
         sess = requests.Session()
         adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
         sess.mount("https://", adapter)
-        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Wallet-Finder/7.1"})
+        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Wallet-Finder/8.3"})
         _THREAD_LOCAL.session = sess
     return sess
 
@@ -311,7 +311,7 @@ def fetch_v2_cursor(
 
 # ======================== STEP 1: EXPANDED LEADERBOARD V2 ========================
 def _extract_wallet_addr(item: dict[str, Any]) -> str:
-    """Trích xuất địa chỉ 0x bất kể API trả về snake_case hay camelCase."""
+    """Trích xuất địa chỉ 0x bất kể API trả về user_id, proxy_wallet hay camelCase."""
     if not isinstance(item, dict):
         return ""
     for k in ("user_id", "proxy_wallet", "proxyWallet", "user", "wallet", "address", "trader", "userAddress"):
@@ -320,7 +320,7 @@ def _extract_wallet_addr(item: dict[str, Any]) -> str:
             return val
     prof = item.get("profile")
     if isinstance(prof, dict):
-        for k in ("proxy_wallet", "proxyWallet", "address", "wallet"):
+        for k in ("user_id", "proxy_wallet", "proxyWallet", "address", "wallet"):
             val = str(prof.get(k) or "").strip().lower()
             if EVM_ADDR_RE.match(val):
                 return val
@@ -922,14 +922,13 @@ def run_finder_v8(
 
     drop_t2 = len(t1_pass) - len(t2_pass)
 
-    # ---- TẦNG 3 (DEEP AUDIT): CHỈ CHẠY CHO NHÓM SỐNG SÓT ----
-t3_data: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], bool]] = {}
+    # ---- TẦNG 3 (DEEP AUDIT & ANTI-TRUNCATION): CHỈ CHẠY CHO NHÓM SỐNG SÓT ----
+    t3_data: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], bool]] = {}
     t3_todo: list[str] = []
     for r in t2_pass:
-        c_val = cache.get(f"t3_full:{r['wallet']}")
+        c_val = cache.get(f"t3_v83:{r['wallet']}")
         if c_val is not None:
-            is_tr = bool(c_val.get("truncated", False)) or (len(c_val.get("pos", [])) >= int(cfg["max_markets"]))
-            t3_data[r["wallet"]] = (c_val["pos"], c_val["act"], is_tr)
+            t3_data[r["wallet"]] = (c_val["pos"], c_val["act"], bool(c_val.get("truncated", False)))
         else:
             t3_todo.append(r["wallet"])
 
@@ -944,7 +943,7 @@ t3_data: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], bool]] = {}
                 w, full_pos, full_act, is_tr = fut.result()
                 t3_data[w] = (full_pos, full_act, is_tr)
                 if full_pos:
-                    cache_writes.append((f"t3_full:{w}", {"pos": full_pos, "act": full_act, "truncated": is_tr}))
+                    cache_writes.append((f"t3_v83:{w}", {"pos": full_pos, "act": full_act, "truncated": is_tr}))
                 done += 1
                 progress_cb(
                     0.72 + 0.26 * (done / len(t3_todo)),
@@ -958,10 +957,41 @@ t3_data: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], bool]] = {}
     for row in t2_pass:
         w = row["wallet"]
         full_pos, full_act, is_tr = t3_data.get(w, ([], [], False))
-        if is_tr or len(full_pos) > int(cfg["max_markets"]):
-            skipped.append({**row, "gate": "Tầng 3: Chặn Bot", "reason": f"Vượt trần > {int(cfg['max_markets']):,} vị thế (Tránh cắt cụt)"})
+        settled_cnt = sum(1 for p in full_pos if str(p.get("status") or "").upper() != "OPEN")
+        if is_tr or settled_cnt > int(cfg["max_markets"]):
+            skipped.append(
+                {
+                    **row,
+                    "gate": "Tầng 3: Chặn Bot / Cắt cụt",
+                    "reason": f"Vượt trần > {int(cfg['max_markets']):,} kèo đóng (Tránh thiên lệch cắt cụt)",
+                }
+            )
             continue
+
         ledger = _build_ledger(full_pos, full_act)
+        ev = _evaluate_4_pillars(ledger, cfg, cat_code, z_min_dyn, evt_max_z)
+        if ev["gates"] >= 3:
+            candidates.append(
+                {
+                    "rank": row["rank"],
+                    "verdict": ev["verdict"],
+                    "maturity": ev["maturity"],
+                    "user_name": row["user_name"],
+                    "wallet": w,
+                    "med_pos": ev["med_pos"],
+                    "n_settled": ev["n_settled"],
+                    "hold_redeem": ev["hold_redeem"],
+                    "pnl_disp": ev["pnl_disp"],
+                    "edge_z": ev["edge_z"],
+                    "profile_url": row["profile_url"],
+                    "flags": ev["flags"],
+                    "_gates": ev["gates"],
+                    "_deflated_z": ev["deflated_z"],
+                }
+            )
+        else:
+            skipped.append({**row, "gate": f"Tầng 3 ({ev['gates']}/4)", "reason": ev["flags"]})
+
     cand_df = pd.DataFrame(candidates)
     if not cand_df.empty:
         cand_df = cand_df.sort_values(["_gates", "_deflated_z"], ascending=[False, False]).reset_index(drop=True)
@@ -991,7 +1021,7 @@ if "scan_pack_v8" not in st.session_state:
     st.session_state["scan_pack_v8"] = None
 
 with st.sidebar:
-    st.header("🔒 Chế Độ Lọc (v8.2 Anti-Overfit)")
+    st.header("🔒 Chế Độ Lọc (v8.3 Anti-Overfit)")
     preset_name = st.radio("Bộ luật khóa cứng:", options=list(STRATEGY_PRESETS.keys()), index=1)
     cfg = STRATEGY_PRESETS[preset_name]
 
@@ -1009,6 +1039,7 @@ with st.sidebar:
         f"""
 * **Bề mặt:** PnL ≥ `${cfg['min_net_pnl']:,.0f}` • P/V ≥ `{cfg['min_pv_pct']}%`
 * **Tầng 1 (Fail-Fast):** Nghỉ ≤ `{int(cfg['max_inactive_days'])}d` • Diệt bán non sớm
+* **Chống Cắt Cụt:** Loại thẳng ví vượt trần `>{int(cfg['max_markets']):,}` kèo đóng
 * **Lưới 1 (Size 30d):** Weather ≥ `${cfg['min_med_pos_weather']:.0f}` • Khác ≥ `${cfg['min_med_pos_other']:.0f}` • Hold ≥ `{cfg['min_hold_hours']}h`
 * **Lưới 2 (Hold):** Zero-Sell ≥ `{cfg['min_zero_sell_pct']:.0f}%` **VÀ** REDEEM ≥ `{cfg['min_hold_redeem']:.0f}%`
 * **Lưới 3 (Edge):** ROI ≥ `{cfg['min_true_roi']}%` • Edge ≥ `+{cfg['min_cap_edge']}%` • **Z động theo Top N**
@@ -1024,15 +1055,15 @@ with st.sidebar:
         st.toast("Đã dọn sạch SQLite Cache!")
         st.rerun()
 
-st.title("⚡ Polymarket Pro Wallet Finder v8.2 (Fast 3-Tier)")
+st.title("⚡ Polymarket Pro Wallet Finder v8.3 (Fast 3-Tier)")
 
-with st.expander("📖 Kiến trúc Phễu 3 Tầng & Z Động theo N (Chỉ đọc)", expanded=False):
+with st.expander("📖 Kiến trúc Phễu 3 Tầng & Chống Cắt Cụt (Chỉ đọc)", expanded=False):
     g1, g2, g3, g4 = st.columns(4)
     g1.markdown(
         "**1. Phễu Fail-Fast (>10x)**\n"
         "- Chạy trên lõi `requests` 24 luồng ổn định\n"
         "- Tầng 1 diệt ví ngủ đông & lướt sóng\n"
-        "- Tầng 3 chỉ tải sâu nhóm sống sót"
+        "- Tầng 3 loại thẳng ví vượt trần `4,000` kèo (chống cắt cụt)"
     )
     g2.markdown(
         "**2. Z-Score Động theo N**\n"
@@ -1055,9 +1086,9 @@ with st.expander("📖 Kiến trúc Phễu 3 Tầng & Z Động theo N (Chỉ đ
 
 c1, c2, c3, c4, c5, c6 = st.columns([2.0, 1.3, 0.9, 1.0, 1.1, 1.4])
 cat_lbl = c1.selectbox("Category", options=list(CATEGORY_OPTIONS.keys()), index=0)
-rng_lbl = c2.selectbox("Range", options=list(RANGE_OPTIONS.keys()), index=0)
+rng_lbl = c2.selectbox("Range", options=list(RANGE_OPTIONS.keys()), index=3)
 order_by = c3.selectbox("Xếp hạng", options=["PNL", "VOL"], index=0)
-top_n = c4.number_input("Top N", min_value=20, max_value=1000, value=200, step=50)
+top_n = c4.number_input("Top N", min_value=20, max_value=1000, value=500, step=50)
 merge_vol = c5.checkbox("Gộp PNL+VOL", value=False, help="Quét gộp cả bảng PNL và VOL để đỡ sót ví")
 c6.markdown("<div style='height: 28px'></div>", unsafe_allow_html=True)
 run_btn = c6.button("🚀 QUÉT NHANH", type="primary", use_container_width=True)
@@ -1093,6 +1124,7 @@ if run_btn:
             st.error(pack["error"])
         else:
             st.session_state["scan_pack_v8"] = pack
+            st.rerun()
     except Exception as exc:
         pbar.empty()
         st.error(f"Lỗi thực thi: {exc}")
