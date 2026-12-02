@@ -16,7 +16,7 @@ from requests.adapters import HTTPAdapter
 import streamlit as st
 
 st.set_page_config(
-    page_title="Polymarket Pro Wallet Finder (v8.1 Fast)",
+    page_title="Polymarket Pro Wallet Finder (v8.2 Fast)",
     page_icon="⚡",
     layout="wide",
 )
@@ -111,7 +111,7 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
-# ======================== HTTP SESSION (PROVEN V7 STACK) ========================
+# ======================== HTTP SESSION ========================
 def get_http_session() -> requests.Session:
     sess = getattr(_THREAD_LOCAL, "session", None)
     if sess is None:
@@ -260,21 +260,29 @@ def fetch_v2_cursor(
 
         if resp.status_code != 200:
             if diag_out is not None:
-                diag_out.append(f"HTTP {resp.status_code}: {resp.text[:160].strip()}")
+                diag_out.append(f"HTTP {resp.status_code}: {resp.text[:180].strip()}")
             break
 
         try:
             payload = resp.json()
         except ValueError:
             if diag_out is not None:
-                diag_out.append(f"JSON không hợp lệ: {resp.text[:120].strip()}")
+                diag_out.append(f"JSON không hợp lệ: {resp.text[:140].strip()}")
             break
 
         if isinstance(payload, list):
+            if not payload and diag_out is not None and not rows:
+                diag_out.append(f"API trả về mảng rỗng [] (params={params})")
             rows.extend(payload)
             break
 
-        batch = payload.get("data") or []
+        batch = (
+            payload.get("data")
+            or payload.get("results")
+            or payload.get("leaderboard")
+            or payload.get("items")
+            or []
+        )
         if batch:
             rows.extend(batch)
         elif diag_out is not None and not rows:
@@ -302,6 +310,23 @@ def fetch_v2_cursor(
 
 
 # ======================== STEP 1: EXPANDED LEADERBOARD V2 ========================
+def _extract_wallet_addr(item: dict[str, Any]) -> str:
+    """Trích xuất địa chỉ 0x bất kể API trả về snake_case hay camelCase."""
+    if not isinstance(item, dict):
+        return ""
+    for k in ("proxy_wallet", "proxyWallet", "user", "wallet", "address", "trader", "userAddress"):
+        val = str(item.get(k) or "").strip().lower()
+        if EVM_ADDR_RE.match(val):
+            return val
+    prof = item.get("profile")
+    if isinstance(prof, dict):
+        for k in ("proxy_wallet", "proxyWallet", "address", "wallet"):
+            val = str(prof.get(k) or "").strip().lower()
+            if EVM_ADDR_RE.match(val):
+                return val
+    return ""
+
+
 def step1_fetch_leaderboard(
     category: str,
     rng_code: str,
@@ -328,7 +353,6 @@ def step1_fetch_leaderboard(
             max_items=per_slice_n,
             diag_out=diag_logs,
         )
-        # Fallback thử viết hoa time_period nếu bản viết thường trả rỗng
         if not raw and p_code.islower():
             raw, _ = fetch_v2_cursor(
                 LEADERBOARD_URL,
@@ -346,15 +370,27 @@ def step1_fetch_leaderboard(
             slice_outputs.append(fut.result())
 
     wallet_map: dict[str, dict[str, Any]] = {}
+    raw_sample = ""
     for p_lbl, o_lbl, raw in slice_outputs:
+        if raw and not raw_sample:
+            raw_sample = str(raw[0])[:260]
         for idx, item in enumerate(raw, start=1):
-            wallet = str(item.get("proxy_wallet") or item.get("user") or "").strip().lower()
-            if not EVM_ADDR_RE.match(wallet):
+            wallet = _extract_wallet_addr(item)
+            if not wallet:
                 continue
-            pnl = sf(item.get("pnl"))
-            vol = sf(item.get("vol") or item.get("volume"))
+            pnl = sf(item.get("pnl") or item.get("total_pnl") or item.get("totalPnl"))
+            vol = sf(item.get("vol") or item.get("volume") or item.get("total_volume") or item.get("totalVolume"))
             rank = int(sf(item.get("rank"), idx))
-            uname = str(item.get("user_name") or item.get("name") or "").strip() or f"{wallet[:6]}...{wallet[-4:]}"
+            uname = (
+                str(
+                    item.get("user_name")
+                    or item.get("userName")
+                    or item.get("name")
+                    or item.get("pseudonym")
+                    or ""
+                ).strip()
+                or f"{wallet[:6]}...{wallet[-4:]}"
+            )
             pv_pct = round((pnl / vol * 100.0) if vol > 0 else 0.0, 2)
 
             prev = wallet_map.get(wallet)
@@ -371,7 +407,12 @@ def step1_fetch_leaderboard(
                 }
 
     if not wallet_map:
-        err_msg = diag_logs[0] if diag_logs else "Không có bản ghi hợp lệ từ /v2/leaderboard."
+        if raw_sample:
+            err_msg = f"Không đọc được địa chỉ 0x từ mẫu JSON: {raw_sample}"
+        elif diag_logs:
+            err_msg = diag_logs[0]
+        else:
+            err_msg = "API trả về danh sách trống."
         return pd.DataFrame(), err_msg
 
     df = pd.DataFrame(wallet_map.values()).sort_values(["rank", "pnl_usdc"], ascending=[True, False])
@@ -387,13 +428,13 @@ def _build_ledger(raw_pos: list[dict[str, Any]], raw_act: list[dict[str, Any]]) 
     act_by_co: dict[tuple[str, str], dict[str, Any]] = {}
 
     for a in raw_act:
-        atype = str(a.get("type") or "").upper()
+        atype = str(a.get("type") or a.get("activity_type") or "").upper()
         side = str(a.get("side") or "").upper()
         ts = to_epoch(a.get("timestamp") or a.get("created_at"))
-        usdc = sf(a.get("usdc_size") or a.get("amount_usdc"))
+        usdc = sf(a.get("usdc_size") or a.get("amount_usdc") or a.get("amount"))
         if usdc <= 0:
             usdc = sf(a.get("size")) * sf(a.get("price"))
-        tid = str(a.get("asset") or a.get("token_id") or "").strip()
+        tid = str(a.get("asset") or a.get("token_id") or a.get("asset_id") or "").strip()
         co = (str(a.get("condition_id") or "").strip(), str(a.get("outcome") or "").strip().lower())
 
         for store, key in ((act_by_tid, tid), (act_by_co, co)):
@@ -431,7 +472,7 @@ def _build_ledger(raw_pos: list[dict[str, Any]], raw_act: list[dict[str, Any]]) 
     ordered_pos = sorted(raw_pos, key=lambda x: 1 if str(x.get("status", "")).upper() == "OPEN" else 0)
     for p in ordered_pos:
         cid = str(p.get("condition_id") or "").strip()
-        tid = str(p.get("token_id") or "").strip()
+        tid = str(p.get("token_id") or p.get("asset") or p.get("asset_id") or "").strip()
         outcome = str(p.get("outcome") or "").strip()
         status = str(p.get("status") or "OPEN").upper()
         key = (cid, tid or outcome.lower())
@@ -966,7 +1007,7 @@ if "scan_pack_v8" not in st.session_state:
     st.session_state["scan_pack_v8"] = None
 
 with st.sidebar:
-    st.header("🔒 Chế Độ Lọc (v8.1 Anti-Overfit)")
+    st.header("🔒 Chế Độ Lọc (v8.2 Anti-Overfit)")
     preset_name = st.radio("Bộ luật khóa cứng:", options=list(STRATEGY_PRESETS.keys()), index=1)
     cfg = STRATEGY_PRESETS[preset_name]
 
@@ -999,7 +1040,7 @@ with st.sidebar:
         st.toast("Đã dọn sạch SQLite Cache!")
         st.rerun()
 
-st.title("⚡ Polymarket Pro Wallet Finder v8.1 (Fast 3-Tier)")
+st.title("⚡ Polymarket Pro Wallet Finder v8.2 (Fast 3-Tier)")
 
 with st.expander("📖 Kiến trúc Phễu 3 Tầng & Z Động theo N (Chỉ đọc)", expanded=False):
     g1, g2, g3, g4 = st.columns(4)
