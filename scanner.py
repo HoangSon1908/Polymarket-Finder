@@ -728,18 +728,21 @@ def _worker_tier2(wallet: str) -> tuple[str, dict[str, Any]]:
 
 def _worker_tier3(
     wallet: str, t2_snap: dict[str, Any], max_act_pages: int, max_markets: int
-) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool]:
     max_pos_pages = max(2, math.ceil(max_markets / 500))
     all_pos: list[dict[str, Any]] = []
+    is_truncated = False
 
     for st_name in ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST"):
         if t2_snap.get(st_name, {}).get("has_more", False):
-            rows, _ = fetch_v2_cursor(
+            rows, still_more = fetch_v2_cursor(
                 POSITIONS_URL,
                 {"user": wallet, "status": st_name, "limit": 500},
                 max_pages=max_pos_pages,
                 max_items=max_markets,
             )
+            if still_more:
+                is_truncated = True
             for r in rows:
                 r.setdefault("status", st_name)
             all_pos.extend(rows)
@@ -756,7 +759,7 @@ def _worker_tier3(
     full_act, _ = fetch_v2_cursor(
         ACTIVITY_URL, {"user": wallet, "limit": 500}, max_pages=max_act_pages
     )
-    return wallet, all_pos, full_act
+    return wallet, all_pos, full_act, is_truncated
 
 
 def run_finder_v8(
@@ -920,12 +923,13 @@ def run_finder_v8(
     drop_t2 = len(t1_pass) - len(t2_pass)
 
     # ---- TẦNG 3 (DEEP AUDIT): CHỈ CHẠY CHO NHÓM SỐNG SÓT ----
-    t3_data: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+t3_data: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], bool]] = {}
     t3_todo: list[str] = []
     for r in t2_pass:
         c_val = cache.get(f"t3_full:{r['wallet']}")
         if c_val is not None:
-            t3_data[r["wallet"]] = (c_val["pos"], c_val["act"])
+            is_tr = bool(c_val.get("truncated", False)) or (len(c_val.get("pos", [])) >= int(cfg["max_markets"]))
+            t3_data[r["wallet"]] = (c_val["pos"], c_val["act"], is_tr)
         else:
             t3_todo.append(r["wallet"])
 
@@ -937,10 +941,10 @@ def run_finder_v8(
                 for w in t3_todo
             ]
             for fut in as_completed(futs):
-                w, full_pos, full_act = fut.result()
-                t3_data[w] = (full_pos, full_act)
+                w, full_pos, full_act, is_tr = fut.result()
+                t3_data[w] = (full_pos, full_act, is_tr)
                 if full_pos:
-                    cache_writes.append((f"t3_full:{w}", {"pos": full_pos, "act": full_act}))
+                    cache_writes.append((f"t3_full:{w}", {"pos": full_pos, "act": full_act, "truncated": is_tr}))
                 done += 1
                 progress_cb(
                     0.72 + 0.26 * (done / len(t3_todo)),
@@ -953,31 +957,11 @@ def run_finder_v8(
     candidates: list[dict[str, Any]] = []
     for row in t2_pass:
         w = row["wallet"]
-        full_pos, full_act = t3_data.get(w, ([], []))
+        full_pos, full_act, is_tr = t3_data.get(w, ([], [], False))
+        if is_tr or len(full_pos) > int(cfg["max_markets"]):
+            skipped.append({**row, "gate": "Tầng 3: Chặn Bot", "reason": f"Vượt trần > {int(cfg['max_markets']):,} vị thế (Tránh cắt cụt)"})
+            continue
         ledger = _build_ledger(full_pos, full_act)
-        ev = _evaluate_4_pillars(ledger, cfg, cat_code, z_min_dyn, evt_max_z)
-        if ev["gates"] >= 3:
-            candidates.append(
-                {
-                    "rank": row["rank"],
-                    "verdict": ev["verdict"],
-                    "maturity": ev["maturity"],
-                    "user_name": row["user_name"],
-                    "wallet": w,
-                    "med_pos": ev["med_pos"],
-                    "n_settled": ev["n_settled"],
-                    "hold_redeem": ev["hold_redeem"],
-                    "pnl_disp": ev["pnl_disp"],
-                    "edge_z": ev["edge_z"],
-                    "profile_url": row["profile_url"],
-                    "flags": ev["flags"],
-                    "_gates": ev["gates"],
-                    "_deflated_z": ev["deflated_z"],
-                }
-            )
-        else:
-            skipped.append({**row, "gate": f"Tầng 3 ({ev['gates']}/4)", "reason": ev["flags"]})
-
     cand_df = pd.DataFrame(candidates)
     if not cand_df.empty:
         cand_df = cand_df.sort_values(["_gates", "_deflated_z"], ascending=[False, False]).reset_index(drop=True)
