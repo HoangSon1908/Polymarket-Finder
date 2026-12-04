@@ -28,6 +28,8 @@ EVM_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+|```|</?[a-zA-Z_][a-zA-Z0-9_-]*[^>]*>")
 ANCHORS = ("user", "status", "category", "time_period", "order_by", "sort_by", "sort_direction", "type", "side", "start")
 SETTLED_ST = ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST", "MERGEABLE")
+ST_PRIO = {"CLOSED": 5, "REDEEMABLE_LOST": 4, "REDEEMABLE": 3, "MERGEABLE": 2, "OPEN": 1}
+TAKER_FEE = {"WEATHER": 0.01, "POLITICS": 0.01, "MENTIONS": 0.01, "ESPORTS": 0.05, "SPORTS": 0.05, "FINANCE": 0.05, "TECH": 0.05}
 
 CATEGORIES = {
     "Weather (Thời tiết)": "WEATHER", "Esports (CS2/LoL/Dota)": "ESPORTS", "Sports (NBA/Tennis/Bóng đá)": "SPORTS",
@@ -155,8 +157,9 @@ def build_ledger(raw_pos: list[dict[str, Any]], raw_act: list[dict[str, Any]], s
     df["status"] = _col(df, ("status", "_q"), "CLOSED").astype(str).str.upper()
     for dst, ks in (("condition_id", ("condition_id",)), ("token_id", ("token_id", "asset", "asset_id")), ("event_id", ("event_id",)), ("event_slug", ("event_slug", "slug")), ("outcome", ("outcome",))):
         df[dst] = _col(df, ks, "").astype(str).str.strip()
-    key = np.where(df["token_id"] != "", df["token_id"] + "|" + df["status"], df["condition_id"] + "|" + df["outcome"].str.lower() + "|" + df["status"])
-    df = df.loc[~pd.Series(key, index=df.index).duplicated(keep="first")].reset_index(drop=True)
+    df["_p"] = df["status"].map(ST_PRIO).fillna(0)
+    df["_k"] = np.where(df["token_id"] != "", "tk:" + df["token_id"], "co:" + df["condition_id"] + "|" + df["outcome"].str.lower())
+    df = df.sort_values("_p", ascending=False, kind="stable").drop_duplicates("_k", keep="first").drop(columns=["_p", "_k"]).reset_index(drop=True)
 
     df["avg_price"] = pd.to_numeric(_col(df, ("avg_price",)), errors="coerce").fillna(0.0)
     df["total_size"] = pd.to_numeric(_col(df, ("total_size",)), errors="coerce").fillna(0.0)
@@ -252,19 +255,20 @@ def probe_clob(get_s: Callable[[], requests.Session], raw_act: list[dict[str, An
     with ThreadPoolExecutor(max_workers=4) as ex:
         return analyze_clob_samples(list(ex.map(_one, picked)))
 
-def build_event_episodes(settled: pd.DataFrame, delay_c: float = 0.0) -> pd.DataFrame:
+def build_event_episodes(settled: pd.DataFrame, delay_c: float = 0.0, fee_rate: float = 0.02) -> pd.DataFrame:
     sub = settled[settled["true_cost"] > 0.05]
     if sub.empty:
         return pd.DataFrame()
     c, pnl, p = sub["true_cost"].to_numpy("float64"), sub["total_pnl"].to_numpy("float64"), sub["avg_price"].clip(0.02, 0.98).to_numpy("float64")
-    pnl_adj = np.maximum(0.0, c + pnl) * (p / np.minimum(0.995, p + max(0.0, delay_c) / 100.0)) - c
+    p_d = np.minimum(0.99, p + max(0.0, delay_c) / 100.0)
+    pnl_adj = np.maximum(0.0, c + pnl) * (p / np.minimum(0.995, p_d + max(0.0, fee_rate) * p_d * (1.0 - p_d))) - c
     ep = pd.DataFrame({"ev": sub["event_cluster_id"].to_numpy(), "c": c, "pa": pnl_adj, "ts": sub["last_ts"].fillna(sub["first_ts"]).to_numpy("float64")}).groupby("ev", sort=False).agg(ev_cost=("c", "sum"), ev_pnl_adj=("pa", "sum"), ev_ts=("ts", "max")).reset_index()
     if len(ep) >= 10 and not (kept := ep[ep["ev_cost"] >= min(5.0, max(1.0, 0.05 * float(ep["ev_cost"].median())))]).empty:
         ep = kept.reset_index(drop=True)
     ep["ev_roi_adj"] = (ep["ev_pnl_adj"] / ep["ev_cost"]).clip(-1.0, 8.0)
     return ep
 
-def score_wallet(df: pd.DataFrame, cfg: dict[str, Any], z_min: float, clob_probe: dict[str, Any] | None = None, sells_complete: bool = True, now_ts: float | None = None) -> dict[str, Any]:
+def score_wallet(df: pd.DataFrame, cfg: dict[str, Any], z_min: float, clob_probe: dict[str, Any] | None = None, sells_complete: bool = True, now_ts: float | None = None, cat: str = "OVERALL") -> dict[str, Any]:
     settled = df[df["status"] != "OPEN"] if not df.empty else pd.DataFrame()
     open_df = df[df["status"] == "OPEN"] if not df.empty else pd.DataFrame()
     if settled.empty:
@@ -293,7 +297,7 @@ def score_wallet(df: pd.DataFrame, cfg: dict[str, Any], z_min: float, clob_probe
     pr = clob_probe or {}
     cn, d1m, clv, mk, ec = int(pr.get("n_samples") or 0), pr.get("med_drift_1m_c"), pr.get("med_clv_60s_c"), pr.get("maker_ratio_pct"), str(pr.get("execution_class") or "INSUFFICIENT")
     delay_c = round(min(10.0, max(0.0, float(d1m))) + (1.5 if (mk or 0) >= 55 else (0.5 if (mk or 0) >= 40 else 0.0)), 2) if (cn >= 3 and d1m is not None) else 1.0
-    ep = build_event_episodes(settled, delay_c=delay_c)
+    ep = build_event_episodes(settled, delay_c=delay_c, fee_rate=TAKER_FEE.get(cat, 0.02))
     n_ev, med_ev = len(ep), (round(float(ep["ev_cost"].median()), 2) if len(ep) else 0.0)
     g_adj = np.log(np.clip(1.0 + 0.05 * ep["ev_roi_adj"].to_numpy("float64"), 0.01, None)) if n_ev else np.array([0.0])
     w_eb = n_ev / (n_ev + 20.0)
@@ -355,6 +359,8 @@ def run_scan(cat: str, rng: str, order_by: str, top_n: int, merge_vol: bool, cfg
                     nm = clean_text(r.get("user_name") or r.get("userName") or r.get("name") or r.get("pseudonym") or "", 48) or f"{w[:6]}...{w[-4:]}"
                     if w not in wmap or pnl > wmap[w]["pnl"]:
                         wmap[w] = dict(rank=min(int(sf(r.get("rank"), idx)), wmap[w]["rank"]) if w in wmap else int(sf(r.get("rank"), idx)), user_name=nm, wallet=w, pnl=pnl, pv=round(pnl / vol * 100, 2) if vol > 0 else 0.0, profile_url=f"https://polymarket.com/profile/{w}")
+                    else:
+                        wmap[w]["rank"] = min(wmap[w]["rank"], int(sf(r.get("rank"), idx)))
             if not wmap:
                 return {"error": "Leaderboard trả về rỗng."}
 
@@ -392,9 +398,9 @@ def run_scan(cat: str, rng: str, order_by: str, top_n: int, merge_vol: bool, cfg
                 sells, sells_tr, _ = fetch_cursor(get_s, f"{BASE_V2}/activity", {"user": w, "type": "TRADE", "side": "SELL", "limit": 500, "start": act_s}, stats, lock, max_pages=6, stop_ts=cut, ts_keys=("timestamp",))
                 buys = fetch_cursor(get_s, f"{BASE_V2}/activity", {"user": w, "type": "TRADE", "side": "BUY", "limit": 500, "start": act_s}, stats, lock, max_pages=6, stop_ts=cut, ts_keys=("timestamp",))[0]
                 ledger = build_ledger(settled_p + open_p, sells + buys, sells_complete=not sells_tr, window_days=window_days, now_ts=now_ts)
-                ev = score_wallet(ledger, cfg, z_min, sells_complete=not sells_tr, now_ts=now_ts)
+                ev = score_wallet(ledger, cfg, z_min, sells_complete=not sells_tr, now_ts=now_ts, cat=cat)
                 if ev["copy_verdict"] in ("COPY_READY", "WATCHLIST"):
-                    ev = score_wallet(ledger, cfg, z_min, clob_probe=probe_clob(get_s, buys, stats, lock, 12), sells_complete=not sells_tr, now_ts=now_ts)
+                    ev = score_wallet(ledger, cfg, z_min, clob_probe=probe_clob(get_s, buys, stats, lock, 12), sells_complete=not sells_tr, now_ts=now_ts, cat=cat)
                 if ev["copy_verdict"] in ("COPY_READY", "WATCHLIST"):
                     return "cand", {**row, **ev}, True
                 return "skip", {**row, "gate": f"Tier 3 ({ev['copyability_score']:.0f}pt)", "reason": " • ".join(ev["hygiene_fails"][:4]) or "Below threshold"}, True
@@ -465,7 +471,7 @@ def main() -> None:
             bt_link = lambda w, n="": f"{bt_url.rstrip('/')}/?{urlencode({'wallet': w, 'autorun': '1', **({'name': n} if n else {})})}" if bt_url else ""
             df = pd.DataFrame([dict(rank=c["rank"], status="🟢 Copy-Ready" if c["copy_verdict"] == "COPY_READY" else "🟡 Watchlist", user_name=c["user_name"], score=c["copyability_score"], logg=c["shrunk_log_g_pct"], zs=c["zero_sell_pct"], d1m=c["clob_drift_1m_c"], clv=c["clob_clv_60s_c"], mk=c["maker_ratio_pct"], cls=em.get(c["execution_class"], "⚪ N/A"), wf=c["wf_label"], ev=c["n_events"], sz=c["med_event_usd"], hold=c["med_hold_hours"], roi=c["roi_pct"], ez=c["event_z"], wallet=c["wallet"], audit=bt_link(c["wallet"], c["user_name"]), profile=c["profile_url"]) for c in cands])
             cols = ["rank", "status", "user_name", "score", "logg", "zs", "d1m", "clv", "mk", "cls", "wf", "ev", "sz", "hold", "roi", "ez", "wallet"] + (["audit"] if bt_url else []) + ["profile"]
-            cc = dict(rank=st.column_config.NumberColumn("Hạng", format="#%d"), status=st.column_config.TextColumn("Trạng thái"), user_name=st.column_config.TextColumn("Tên ví"), score=st.column_config.ProgressColumn("Điểm Copy", min_value=0, max_value=100, format="%.1f"), logg=st.column_config.NumberColumn("LogG (+60s)", format="%+.3f%%"), zs=st.column_config.NumberColumn("Zero-Sell", format="%.0f%%"), d1m=st.column_config.NumberColumn("CLOB +1m", format="%+.2f¢"), clv=st.column_config.NumberColumn("CLV 60s", format="%+.2f¢"), mk=st.column_config.NumberColumn("Maker %", format="%.0f%%"), cls=st.column_config.TextColumn("Loại Lệnh"), wf=st.column_config.TextColumn("WF 30d"), ev=st.column_config.NumberColumn("Events", format="%d"), sz=st.column_config.NumberColumn("Size/Ev", format="$%,.0f"), hold=st.column_config.NumberColumn("Hold", format="%.1fh"), roi=st.column_config.NumberColumn("ROI", format="%+.1f%%"), ez=st.column_config.NumberColumn("EventZ", format="%.2f"), wallet=st.column_config.TextColumn("0x"), audit=st.column_config.LinkColumn("Backtest", display_text="Audit ↗"), profile=st.column_config.LinkColumn("Profile", display_text="Mở ↗"))
+            cc = dict(rank=st.column_config.NumberColumn("Hạng", format="#%d"), status=st.column_config.TextColumn("Trạng thái"), user_name=st.column_config.TextColumn("Tên ví"), score=st.column_config.ProgressColumn("Điểm Copy", min_value=0, max_value=100, format="%.1f"), logg=st.column_config.NumberColumn("LogG (+60s+Fee)", format="%+.3f%%"), zs=st.column_config.NumberColumn("Zero-Sell", format="%.0f%%"), d1m=st.column_config.NumberColumn("CLOB +1m", format="%+.2f¢"), clv=st.column_config.NumberColumn("CLV 60s", format="%+.2f¢"), mk=st.column_config.NumberColumn("Maker %", format="%.0f%%"), cls=st.column_config.TextColumn("Loại Lệnh"), wf=st.column_config.TextColumn("WF 30d"), ev=st.column_config.NumberColumn("Events", format="%d"), sz=st.column_config.NumberColumn("Size/Ev", format="$%,.0f"), hold=st.column_config.NumberColumn("Hold", format="%.1fh"), roi=st.column_config.NumberColumn("ROI", format="%+.1f%%"), ez=st.column_config.NumberColumn("EventZ", format="%.2f"), wallet=st.column_config.TextColumn("0x"), audit=st.column_config.LinkColumn("Backtest", display_text="Audit ↗"), profile=st.column_config.LinkColumn("Profile", display_text="Mở ↗"))
             ev = st.dataframe(df[cols], use_container_width=True, hide_index=True, column_config=cc, on_select="rerun", selection_mode="single-row", key="cand_tbl")
             if sel := getattr(getattr(ev, "selection", None), "rows", []):
                 r = df.iloc[sel[0]]
