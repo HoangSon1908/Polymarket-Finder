@@ -16,6 +16,7 @@ __generated_with = "0.24.0"
 app = marimo.App(width="full", app_title="Polymarket Pro Wallet Finder v9.0")
 
 with app.setup:
+    import html
     import os
     from pathlib import Path
     import sys
@@ -40,6 +41,7 @@ with app.setup:
         json_dumps,
         run_finder_scan,
         run_receipts_check,
+        sanitize_untrusted_text,
     )
 
 
@@ -77,16 +79,33 @@ def format_maturity(code: str, pos_m: int, n_m: int) -> str:
     return f"{icon} ({pos_m}/{n_m}T)" if n_m > 0 else f"{icon} (?T)"
 
 
+@app.function
+def render_handoff_html(sel_name: str, sel_wallet: str, audit_href: str) -> str:
+    safe_name = html.escape(sanitize_untrusted_text(sel_name, max_len=64))
+    safe_wallet = html.escape(str(sel_wallet or "").strip())
+    prof_href = html.escape(f"https://polymarket.com/profile/{sel_wallet.strip()}", quote=True)
+    parts = [f"Ví đang chọn: <strong><code>{safe_name}</code></strong> (<code>{safe_wallet}</code>)"]
+    clean_href = str(audit_href or "").strip()
+    if clean_href.startswith(("http://", "https://")):
+        safe_href = html.escape(clean_href, quote=True)
+        parts.append(
+            f'<a href="{safe_href}" target="_blank" rel="noopener"><b>🧬 Mở Kiểm Toán 4 Trục (Tab Backtest ↗)</b></a>'
+        )
+    parts.append(f'<a href="{prof_href}" target="_blank" rel="noopener">Profile Polymarket ↗</a>')
+    return " &nbsp;|&nbsp; ".join(parts)
+
+
 @app.cell
 def _():
     is_script_mode = mo.app_meta().mode == "script"
+    get_store_rev, set_store_rev = mo.state(0)
     client = PolymarketClient(max_concurrency=24)
     store = IntelStore(
         db_path=os.getenv("POLY_CACHE_DB") or None,
         turso_url=os.getenv("TURSO_DATABASE_URL") or None,
         turso_token=os.getenv("TURSO_AUTH_TOKEN") or None,
     )
-    return client, is_script_mode, store
+    return client, get_store_rev, is_script_mode, set_store_rev, store
 
 
 @app.cell
@@ -135,17 +154,25 @@ def _():
 
 
 @app.cell
+def _(preset_radio, window_dropdown):
+    active_cfg = dict(STRATEGY_PRESETS[preset_radio.value])
+    active_cfg["window_days"] = int(window_dropdown.value)
+    return (active_cfg,)
+
+
+@app.cell
 def _(
+    active_cfg,
     backtest_url_input,
     clear_cache_btn,
+    get_store_rev,
     preset_radio,
     receipts_btn,
     store,
     window_dropdown,
     workers_slider,
 ):
-    active_cfg = dict(STRATEGY_PRESETS[preset_radio.value])
-    active_cfg["window_days"] = int(window_dropdown.value)
+    _ = get_store_rev()
     st_stats = store.stats()
     proto_lbl = "HTTP/2" if HAS_HTTP2 else "HTTP/1.1"
 
@@ -177,13 +204,14 @@ Ví đã sync: **{st_stats['wallets_synced']:,}** • Kèo: **{st_stats['positio
             rules_md,
         ]
     )
-    return (active_cfg,)
+    return
 
 
 @app.cell
-def _(clear_cache_btn, store):
+def _(clear_cache_btn, set_store_rev, store):
     mo.stop(not clear_cache_btn.value)
     store.clear_cache()
+    set_store_rev(lambda n: n + 1)
     mo.callout(mo.md("✅ Đã dọn sạch SQLite WAL Cache."), kind="success")
     return
 
@@ -301,6 +329,7 @@ async def _(
     order_dropdown,
     rng_dropdown,
     scan_btn,
+    set_store_rev,
     store,
     top_n_input,
     workers_slider,
@@ -343,6 +372,8 @@ async def _(
             workers=int(workers_slider.value),
             progress_cb=on_progress,
         )
+
+    set_store_rev(lambda n: n + 1)
 
     if "error" in scan_pack:
         scan_status = mo.callout(mo.md(f"❌ {scan_pack['error']}"), kind="danger")
@@ -455,12 +486,7 @@ def _(backtest_url_input, candidate_table, candidates, scan_pack):
         sel_wallet = str(sel["wallet"])
         sel_name = str(sel["Tên ví"])
         audit_href = build_backtest_link(bt_base, sel_wallet, sel_name)
-        prof_href = f"https://polymarket.com/profile/{sel_wallet}"
-        link_parts = [f"Ví đang chọn: **`{sel_name}`** (`{sel_wallet}`)"]
-        if audit_href:
-            link_parts.append(f'<a href="{audit_href}" target="_blank" rel="noopener"><b>🧬 Mở Kiểm Toán 4 Trục (Tab Backtest ↗)</b></a>')
-        link_parts.append(f'<a href="{prof_href}" target="_blank" rel="noopener">Profile Polymarket ↗</a>')
-        handoff_panel = mo.callout(mo.Html(" &nbsp;|&nbsp; ".join(link_parts)), kind="success")
+        handoff_panel = mo.callout(mo.Html(render_handoff_html(sel_name, sel_wallet, audit_href)), kind="success")
 
     near_rows = [
         {"Tên ví": c["user_name"], "wallet": c["wallet"], "Lưới thiếu": " • ".join(c["failed_rules"])}
@@ -543,6 +569,10 @@ def test_finder_helpers():
     cmp_url = build_compare_link("https://bt.example.com", ["0x1", "0x2"])
     assert "wallets=0x1%2C0x2" in cmp_url and "autorun=1" in cmp_url
     assert format_verdict("PASS_4_OF_4", 4).startswith("🟢")
+    banner = render_handoff_html("<script>alert(1)</script>Whale", "0xabc", "javascript:alert(1)")
+    assert "<script>" not in banner
+    assert "javascript:" not in banner
+    assert "**" not in banner
     assert "streamlit" not in sys.modules
     return
 
