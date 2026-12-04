@@ -1,3 +1,2 @@
-aiohttp
-streamlit
-pandas
+streamlit>=1.37
+pandas>=2.2

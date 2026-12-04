@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies (2 minimal deps)
+        run: |
+          test "$(grep -cve '^\s*$' requirements.txt)" -eq 2
+          pip install -r requirements.txt
+          python -c "import requests, numpy, pandas, streamlit"
+      - name: Single-file, LOC<=520, and syntax gate
+        run: |
+          python -m py_compile scanner.py
+          test "$(find . -maxdepth 3 -name '*.py' ! -path './.git/*' | wc -l)" -eq 1
+          LOC=$(wc -l < scanner.py)
+          echo "scanner.py LOC=$LOC"
+          test "$LOC" -le 520
+      - name: Run v10.3 regression & Streamlit AppTest suite
+        run: |
+          python - <<'PY'
+          from streamlit.testing.v1 import AppTest
+          import scanner
+
+          def mk(i, **kw):
+              d = dict(
+                  status="CLOSED", condition_id=f"0xcid_{i}", token_id=f"tok_{i}",
+                  event_id=f"ev_{i}", event_slug=f"temp-nyc-{i}", outcome="Yes",
+                  avg_price=0.5, total_size=100.0, entry_cost_usdc=0.0, total_cost_usdc=0.0,
+                  realized_pnl=50.0, unrealized_pnl=0.0,
+                  first_entry_at=1_790_000_000.0 + i * 86400.0,
+                  last_event_at=1_790_036_000.0 + i * 86400.0,
+              )
+              d.update(kw)
+              return d
+
+          # 1. REDEEMABLE loss bugfix
+          pos_r = [mk(i, status="REDEEMABLE", realized_pnl=50.0 if i < 10 else -50.0) for i in range(20)]
+          df_r = scanner.build_ledger(pos_r, [], sells_complete=True)
+          assert int(df_r["is_win"].sum()) == 10
+          cfg = scanner.PRESETS["v10 Copyability (CLOB + LogG)"]
+          ev_r = scanner.score_wallet(df_r, cfg, 1.45, sells_complete=True)
+          assert abs(ev_r["cap_edge_pct"]) < 0.5
+
+          # 2. Negative-ROI wallet NEVER gets COPY_READY or WATCHLIST
+          now_ts = 1_795_000_000.0
+          pos_neg = [mk(i, event_id=f"w_{i}", avg_price=0.25, total_size=80.0, realized_pnl=60.0,
+                        first_entry_at=now_ts - (i * 2 + 2) * 86400 - 18000, last_event_at=now_ts - (i * 2 + 2) * 86400) for i in range(25)]
+          pos_neg.append(mk(99, event_id="loss", avg_price=0.5, total_size=20000.0, realized_pnl=-10000.0,
+                            first_entry_at=now_ts - 5 * 86400 - 18000, last_event_at=now_ts - 5 * 86400))
+          ev_neg = scanner.score_wallet(scanner.build_ledger(pos_neg, [], True), cfg, 1.45, sells_complete=True, now_ts=now_ts)
+          assert ev_neg["roi_pct"] < 0 and ev_neg["copy_verdict"] == "REJECT"
+
+          # 3. CLOB SLOW_ALPHA / LATENCY_SNIPER / PASSIVE_MAKER
+          def ms(ep, pre, p1, p5, pm):
+              ts = 1_790_000_000
+              return dict(entry_ts=ts, entry_price=ep, history=[{"t": ts-60, "p": pre}, {"t": ts+60, "p": p1}, {"t": ts+300, "p": p5}, {"t": ts+1800, "p": pm}, {"t": ts+3600, "p": pm}])
+          assert scanner.analyze_clob_samples([ms(0.50, 0.50, 0.505, 0.51, 0.56) for _ in range(5)])["execution_class"] == "SLOW_ALPHA"
+          assert scanner.analyze_clob_samples([ms(0.50, 0.495, 0.62, 0.64, 0.65) for _ in range(5)])["execution_class"] == "LATENCY_SNIPER"
+          assert scanner.analyze_clob_samples([ms(0.45, 0.48, 0.46, 0.46, 0.46) for _ in range(5)])["execution_class"] == "PASSIVE_MAKER"
+
+          # 4. Leaderboard v2 user_id wallet extraction check
+          row_v2 = {"user_id": "0x0259b2054f046fe0ee8f3e075fdb85fc3ba9769e", "pnl": 1000}
+          assert scanner.EVM_RE.match(row_v2["user_id"])
+
+          # 5. Streamlit AppTest headless boot
+          at = AppTest.from_file("scanner.py", default_timeout=20)
+          at.run()
+          assert not at.exception, f"AppTest exceptions: {at.exception}"
+          print("FINDER_LEAN_CI_OK")
+          PY

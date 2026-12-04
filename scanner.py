@@ -1,13 +1,18 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""Polymarket Pro Wallet Finder v10.3 — Lean Single-File Streamlit App (<500 LOC)."""
+
+from __future__ import annotations
+
+import inspect
 import json
 import math
+import os
 import re
-import sqlite3
 import threading
 import time
-import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 import numpy as np
 import pandas as pd
@@ -15,1191 +20,472 @@ import requests
 from requests.adapters import HTTPAdapter
 import streamlit as st
 
-st.set_page_config(
-    page_title="Polymarket Pro Wallet Finder (v8.3 Fast)",
-    page_icon="⚡",
-    layout="wide",
-)
-
-# ======================== FIXED STRATEGY CONSTANTS ========================
-BASE_V2_URL = "https://data-api.polymarket.com/v2"
-LEADERBOARD_URL = f"{BASE_V2_URL}/leaderboard"
-POSITIONS_URL = f"{BASE_V2_URL}/positions"
-ACTIVITY_URL = f"{BASE_V2_URL}/activity"
-
-CACHE_DB_PATH = "wallet_finder_v8_cache.sqlite"
-CACHE_TTL_SEC = 12 * 3600  # 12 giờ
-DEFAULT_WORKERS = 24       # 24 luồng song song trên requests Session
-
+VERSION = "10.3"
+BASE_V2 = "https://data-api.polymarket.com/v2"
+CLOB_HIST = "https://clob.polymarket.com/prices-history"
 VN_TZ = timezone(timedelta(hours=7))
-EVM_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
-_THREAD_LOCAL = threading.local()
+EVM_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+|```|</?[a-zA-Z_][a-zA-Z0-9_-]*[^>]*>")
+ANCHORS = ("user", "status", "category", "time_period", "order_by", "sort_by", "sort_direction", "type", "side", "start")
+SETTLED_ST = ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST", "MERGEABLE")
 
-CATEGORY_OPTIONS: dict[str, str] = {
-    "Weather (Thời tiết & Nhiệt độ)": "WEATHER",
-    "Esports (CS2, Dota 2, LoL...)": "ESPORTS",
-    "Sports (NBA, Tennis, Bóng đá...)": "SPORTS",
-    "Finance (Chỉ số, Cổ phiếu, Vàng)": "FINANCE",
-    "Economics (Fed, CPI, GDP)": "ECONOMICS",
-    "Politics (Chính trị & Bầu cử)": "POLITICS",
-    "Crypto (Tiền mã hóa)": "CRYPTO",
-    "Culture (Văn hóa & Giải trí)": "CULTURE",
-    "Mentions (Từ khóa & Phát ngôn)": "MENTIONS",
-    "Tech (Công nghệ & AI)": "TECH",
-    "All Categories (Toàn sàn)": "OVERALL",
+CATEGORIES = {
+    "Weather (Thời tiết)": "WEATHER", "Esports (CS2/LoL/Dota)": "ESPORTS", "Sports (NBA/Tennis/Bóng đá)": "SPORTS",
+    "Finance (Cổ phiếu/Vàng)": "FINANCE", "Economics (Fed/CPI/GDP)": "ECONOMICS", "Politics (Chính trị)": "POLITICS",
+    "Crypto (Tiền mã hóa)": "CRYPTO", "Culture (Giải trí)": "CULTURE", "Mentions (Từ khóa)": "MENTIONS",
+    "Tech (Công nghệ/AI)": "TECH", "All Categories (Toàn sàn)": "OVERALL",
 }
-
-RANGE_OPTIONS: dict[str, str] = {
-    "Monthly (30d)": "month",
-    "All Time": "all",
-    "Weekly (7d)": "week",
-    "Gộp chéo (Month + All)": "CROSS_MA",
+RANGES = {"Gộp chéo (Month + All)": "CROSS_MA", "Monthly (30d)": "MONTH", "All Time": "ALL", "Weekly (7d)": "WEEK"}
+PRESETS = {
+    "v10 Copyability (CLOB + LogG)": dict(min_pnl=500, min_pv=2.0, min_ev=20, max_mkts=6000, max_ev=2500, max_idle=14, min_ev_usd=40, min_hold=2.5, max_live=25, min_zs=72, min_rd=70, min_roi=2.0, min_edge=0.2, min_core=50, max_fav=22, max_hedge=12, max_drift=2.5, min_score=65, strict=False),
+    "Strict Copy-Trade (4/4)": dict(min_pnl=800, min_pv=3.0, min_ev=25, max_mkts=6000, max_ev=2500, max_idle=10, min_ev_usd=60, min_hold=3.0, max_live=20, min_zs=75, min_rd=78, min_roi=4.5, min_edge=1.5, min_core=65, max_fav=15, max_hedge=10, max_drift=2.0, min_score=72, strict=True),
 }
+_FRAGMENT = getattr(st, "fragment", lambda fn: fn)
+_HAS_BORDER = "border" in inspect.signature(st.metric).parameters
 
-# Khóa cứng bậc tự do tham số chống p-hacking
-STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
-    "Chuẩn Copy-Trade (4/4)": {
-        "min_net_pnl": 800.0,
-        "min_pv_pct": 3.0,
-        "min_markets": 60,
-        "max_markets": 4000,
-        "max_inactive_days": 10.0,
-        "min_med_pos_weather": 40.0,
-        "min_med_pos_other": 250.0,
-        "min_hold_hours": 3.0,
-        "live_cutoff_hours": 1.5,
-        "max_live_cap_pct": 20.0,
-        "min_act_matched": 25,
-        "min_hold_redeem": 78.0,
-        "min_zero_sell_pct": 75.0,
-        "min_true_roi": 4.5,
-        "min_cap_edge": 2.5,
-        "z_strict": True,
-        "max_w_entry": 78.0,
-        "min_core_band": 70.0,
-        "max_high_fav": 15.0,
-        "max_hedged_pct": 10.0,
-        "require_ex_top5": True,
-        "require_open_net_positive": True,
-        "max_act_pages": 5,
-    },
-    "Nới lỏng Săn Gem (3/4+)": {
-        "min_net_pnl": 500.0,
-        "min_pv_pct": 2.5,
-        "min_markets": 40,
-        "max_markets": 4000,
-        "max_inactive_days": 14.0,
-        "min_med_pos_weather": 25.0,
-        "min_med_pos_other": 150.0,
-        "min_hold_hours": 2.5,
-        "live_cutoff_hours": 1.5,
-        "max_live_cap_pct": 25.0,
-        "min_act_matched": 20,
-        "min_hold_redeem": 72.0,
-        "min_zero_sell_pct": 68.0,
-        "min_true_roi": 3.5,
-        "min_cap_edge": 2.0,
-        "z_strict": False,
-        "max_w_entry": 80.0,
-        "min_core_band": 65.0,
-        "max_high_fav": 20.0,
-        "max_hedged_pct": 12.0,
-        "require_ex_top5": True,
-        "require_open_net_positive": True,
-        "max_act_pages": 5,
-    },
-}
-
-
-# ======================== HTTP SESSION ========================
-def get_http_session() -> requests.Session:
-    sess = getattr(_THREAD_LOCAL, "session", None)
-    if sess is None:
-        sess = requests.Session()
-        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
-        sess.mount("https://", adapter)
-        sess.headers.update({"Accept": "application/json", "User-Agent": "Polymarket-Wallet-Finder/8.3"})
-        _THREAD_LOCAL.session = sess
-    return sess
-
-
-def sf(val: Any, default: float = 0.0) -> float:
+def sf(v: Any, d: float = 0.0) -> float:
     try:
-        return float(val) if val is not None and not isinstance(val, (dict, list, bool)) else default
-    except (ValueError, TypeError):
-        return default
+        f = float(v) if v is not None and not isinstance(v, (bool, dict, list)) else d
+        return d if math.isnan(f) or math.isinf(f) else f
+    except Exception:
+        return d
 
+def clean_text(v: Any, n: int = 80) -> str:
+    s = re.sub(r"\s+", " ", _CTRL_RE.sub(" ", str(v or ""))).strip()
+    return (s[: n - 1].rstrip() + "…") if len(s) > n else s
 
-def to_epoch(val: Any) -> float | None:
-    if val is None or val == "":
+def to_epoch(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
         return None
-    if isinstance(val, (int, float)):
-        ts = float(val)
-        return ts / 1000.0 if ts > 1e12 else ts
-    s = str(val).strip()
-    if s.isdigit():
-        ts = float(s)
-        return ts / 1000.0 if ts > 1e12 else ts
-    try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+    f = sf(v, -1.0)
+    if f > 0:
+        return f / 1000.0 if f > 1e11 else f
+    dt = pd.to_datetime(str(v).strip(), utc=True, errors="coerce")
+    return None if pd.isna(dt) else float((dt - pd.Timestamp("1970-01-01", tz="UTC")).total_seconds())
 
+def to_epoch_series(s: pd.Series) -> pd.Series:
+    if s.empty:
+        return pd.Series(dtype="float64", index=s.index)
+    num = pd.to_numeric(s, errors="coerce").where(lambda x: x > 0, np.nan)
+    out = pd.Series(np.where(num > 1e11, num / 1000.0, num), index=s.index, dtype="float64")
+    need = out.isna() & s.notna() & (s.astype(str).str.strip() != "")
+    if need.any():
+        dt = pd.to_datetime(s[need], format="mixed", utc=True, errors="coerce")
+        ok = dt.notna()
+        if ok.any():
+            out.loc[dt[ok].index] = (dt[ok] - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds().to_numpy("float64")
+    return out
 
-def calc_evt_max_z(n_scanned: int) -> float:
-    """Nhiễu cực đại kỳ vọng E[max Z | H0] theo Extreme Value Theory."""
-    n = max(int(n_scanned), 2)
-    a = math.sqrt(2.0 * math.log(n))
-    return max(0.0, a - (math.log(max(math.log(n), 1.0001)) + math.log(4.0 * math.pi)) / (2.0 * a))
+# ---------------- THREAD-SAFE HTTP & POLYMARKET v2 ----------------
+def _make_pool(pool_size: int = 16) -> tuple[Callable[[], requests.Session], Callable[[], None]]:
+    tls, created, lock = threading.local(), [], threading.Lock()
+    def get_s() -> requests.Session:
+        if not hasattr(tls, "s"):
+            s = requests.Session()
+            s.mount("https://", HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size))
+            tls.s = s
+            with lock:
+                created.append(s)
+        return tls.s
+    return get_s, lambda: [s.close() for s in created]
 
-
-def calc_dynamic_z_min(n_scanned: int, strict: bool = True) -> tuple[float, float]:
-    em = calc_evt_max_z(n_scanned)
-    z_req = max(1.65, round(0.75 * em, 2)) if strict else max(1.45, round(0.65 * em, 2))
-    return z_req, round(em, 2)
-
-
-# ======================== SQLITE COMPRESSED DISK CACHE ========================
-class DiskCache:
-    """Cache cục bộ nén zlib (TTL 12h) trên main thread."""
-
-    def __init__(self, db_path: str = CACHE_DB_PATH, ttl_sec: int = CACHE_TTL_SEC):
-        self.db_path = db_path
-        self.ttl_sec = ttl_sec
-        self._init_db()
-
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path, timeout=15)
-
-    def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS api_cache (
-                    cache_key TEXT PRIMARY KEY,
-                    updated_at REAL NOT NULL,
-                    payload BLOB NOT NULL
-                )
-                """
-            )
-
-    def get(self, key: str) -> Any | None:
-        now = time.time()
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT updated_at, payload FROM api_cache WHERE cache_key = ?", (key,)
-            ).fetchone()
-        if not row or (now - float(row[0]) > self.ttl_sec):
-            return None
+def fetch_json(get_s: Callable[[], requests.Session], url: str, params: dict[str, Any], stats: dict[str, int], lock: threading.Lock, attempts: int = 3) -> Any:
+    for i in range(attempts):
         try:
-            return json.loads(zlib.decompress(row[1]).decode("utf-8"))
-        except Exception:
-            return None
-
-    def set_many(self, items: list[tuple[str, Any]]) -> None:
-        if not items:
-            return
-        now = time.time()
-        rows = [
-            (k, now, zlib.compress(json.dumps(v, separators=(",", ":")).encode("utf-8"), level=5))
-            for k, v in items
-        ]
-        with self._connect() as conn:
-            conn.executemany(
-                "INSERT OR REPLACE INTO api_cache (cache_key, updated_at, payload) VALUES (?, ?, ?)",
-                rows,
-            )
-
-    def count(self) -> int:
-        with self._connect() as conn:
-            row = conn.execute("SELECT COUNT(*) FROM api_cache").fetchone()
-        return int(row[0]) if row else 0
-
-    def clear(self) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM api_cache")
-            conn.execute("VACUUM")
-
-
-# ======================== DATA API V2 CURSOR FETCHER ========================
-def fetch_v2_cursor(
-    endpoint: str,
-    base_params: dict[str, Any],
-    max_pages: int = 10,
-    max_items: int | None = None,
-    diag_out: list[str] | None = None,
-) -> tuple[list[dict[str, Any]], bool]:
-    """Kéo dữ liệu chuẩn Polymarket Data API v2 (100% Cursor-only, không dùng offset/v1)."""
-    sess = get_http_session()
-    params = dict(base_params)
-    anchor_keys = [k for k in ("user", "status", "category", "time_period", "order_by") if k in params]
-    rows: list[dict[str, Any]] = []
-    seen_cursors: set[str] = set()
-    has_more_left = False
-
-    for _ in range(max_pages):
-        resp = None
-        for attempt in range(4):
+            r = get_s().get(url, params=params, timeout=(8.0, 18.0))
+        except requests.RequestException:
+            time.sleep(0.35 * (i + 1))
+            continue
+        if r.status_code == 200:
             try:
-                r = sess.get(endpoint, params=params, timeout=18)
-                if r.status_code == 429:
-                    time.sleep(min(4.0, 0.8 * (2 ** attempt)))
-                    continue
-                if r.status_code >= 500:
-                    time.sleep(0.5 * (attempt + 1))
-                    continue
-                resp = r
-                break
-            except requests.RequestException as exc:
-                if diag_out is not None and attempt == 3:
-                    diag_out.append(f"Lỗi mạng: {exc}")
-                time.sleep(0.4 * (attempt + 1))
-
-        if resp is None:
-            break
-
-        if resp.status_code != 200:
-            if diag_out is not None:
-                diag_out.append(f"HTTP {resp.status_code}: {resp.text[:180].strip()}")
-            break
-
-        try:
-            payload = resp.json()
-        except ValueError:
-            if diag_out is not None:
-                diag_out.append(f"JSON không hợp lệ: {resp.text[:140].strip()}")
-            break
-
-        if isinstance(payload, list):
-            if not payload and diag_out is not None and not rows:
-                diag_out.append(f"API trả về mảng rỗng [] (params={params})")
-            rows.extend(payload)
-            break
-
-        batch = (
-            payload.get("data")
-            or payload.get("results")
-            or payload.get("leaderboard")
-            or payload.get("items")
-            or []
-        )
-        if batch:
-            rows.extend(batch)
-        elif diag_out is not None and not rows:
-            diag_out.append(f"HTTP 200 nhưng data rỗng (keys={list(payload.keys())}, params={params})")
-
-        pag = payload.get("pagination") or {}
-        nxt = pag.get("next_cursor") or payload.get("next_cursor")
-        has_more = bool(pag.get("has_more", bool(nxt)))
-
-        if max_items is not None and len(rows) >= max_items:
-            rows = rows[:max_items]
-            has_more_left = has_more
-            break
-
-        if not nxt or not has_more or nxt in seen_cursors or not batch:
-            has_more_left = False
-            break
-
-        seen_cursors.add(nxt)
-        params = {k: base_params[k] for k in anchor_keys}
-        params["cursor"] = nxt
-        has_more_left = True
-
-    return rows, has_more_left
-
-
-# ======================== STEP 1: EXPANDED LEADERBOARD V2 ========================
-def _extract_wallet_addr(item: dict[str, Any]) -> str:
-    """Trích xuất địa chỉ 0x bất kể API trả về user_id, proxy_wallet hay camelCase."""
-    if not isinstance(item, dict):
-        return ""
-    for k in ("user_id", "proxy_wallet", "proxyWallet", "user", "wallet", "address", "trader", "userAddress"):
-        val = str(item.get(k) or "").strip().lower()
-        if EVM_ADDR_RE.match(val):
-            return val
-    prof = item.get("profile")
-    if isinstance(prof, dict):
-        for k in ("user_id", "proxy_wallet", "proxyWallet", "address", "wallet"):
-            val = str(prof.get(k) or "").strip().lower()
-            if EVM_ADDR_RE.match(val):
-                return val
-    return ""
-
-
-def step1_fetch_leaderboard(
-    category: str,
-    rng_code: str,
-    order_by: str,
-    top_n: int,
-    include_vol_merge: bool,
-    workers: int,
-) -> tuple[pd.DataFrame, str]:
-    periods = ["month", "all"] if rng_code == "CROSS_MA" else [rng_code]
-    orders = ["PNL", "VOL"] if include_vol_merge else [order_by]
-    slices = [(p, o) for p in periods for o in orders]
-
-    per_slice_n = top_n if len(slices) == 1 else max(40, int(math.ceil(top_n * 0.7)))
-    page_lim = min(20, per_slice_n)
-    max_pages = max(1, math.ceil(per_slice_n / page_lim)) + 1
-
-    diag_logs: list[str] = []
-
-    def _pull_slice(p_code: str, o_code: str) -> tuple[str, str, list[dict[str, Any]]]:
-        raw, _ = fetch_v2_cursor(
-            LEADERBOARD_URL,
-            {"category": category, "time_period": p_code, "order_by": o_code, "limit": page_lim},
-            max_pages=max_pages,
-            max_items=per_slice_n,
-            diag_out=diag_logs,
-        )
-        if not raw and p_code.islower():
-            raw, _ = fetch_v2_cursor(
-                LEADERBOARD_URL,
-                {"category": category, "time_period": p_code.upper(), "order_by": o_code, "limit": page_lim},
-                max_pages=max_pages,
-                max_items=per_slice_n,
-                diag_out=diag_logs,
-            )
-        return p_code, o_code, raw
-
-    slice_outputs: list[tuple[str, str, list[dict[str, Any]]]] = []
-    with ThreadPoolExecutor(max_workers=min(len(slices), workers)) as ex:
-        futs = [ex.submit(_pull_slice, p, o) for p, o in slices]
-        for fut in as_completed(futs):
-            slice_outputs.append(fut.result())
-
-    wallet_map: dict[str, dict[str, Any]] = {}
-    raw_sample = ""
-    for p_lbl, o_lbl, raw in slice_outputs:
-        if raw and not raw_sample:
-            raw_sample = str(raw[0])[:260]
-        for idx, item in enumerate(raw, start=1):
-            wallet = _extract_wallet_addr(item)
-            if not wallet:
-                continue
-            pnl = sf(item.get("pnl") or item.get("total_pnl") or item.get("totalPnl"))
-            vol = sf(item.get("vol") or item.get("volume") or item.get("total_volume") or item.get("totalVolume"))
-            rank = int(sf(item.get("rank"), idx))
-            uname = (
-                str(
-                    item.get("user_name")
-                    or item.get("userName")
-                    or item.get("name")
-                    or item.get("pseudonym")
-                    or ""
-                ).strip()
-                or f"{wallet[:6]}...{wallet[-4:]}"
-            )
-            pv_pct = round((pnl / vol * 100.0) if vol > 0 else 0.0, 2)
-
-            prev = wallet_map.get(wallet)
-            if prev is None or pnl > prev["pnl_usdc"]:
-                wallet_map[wallet] = {
-                    "rank": min(rank, prev["rank"]) if prev else rank,
-                    "user_name": uname,
-                    "wallet": wallet,
-                    "pnl_usdc": round(pnl, 2),
-                    "ui_volume_usdc": round(vol, 2),
-                    "pnl_to_ui_vol_pct": pv_pct,
-                    "source_slice": f"{p_lbl.upper()}/{o_lbl}",
-                    "profile_url": f"https://polymarket.com/profile/{wallet}",
-                }
-
-    if not wallet_map:
-        if raw_sample:
-            err_msg = f"Không đọc được địa chỉ 0x từ mẫu JSON: {raw_sample}"
-        elif diag_logs:
-            err_msg = diag_logs[0]
+                return r.json()
+            except ValueError:
+                return None
+        if r.status_code == 429:
+            with lock:
+                stats["429"] += 1
+            time.sleep(min(6.0, sf(r.headers.get("Retry-After"), 1.0 * (i + 1))))
+        elif r.status_code >= 500:
+            time.sleep(0.45 * (i + 1))
         else:
-            err_msg = "API trả về danh sách trống."
-        return pd.DataFrame(), err_msg
+            return None
+    return None
 
-    df = pd.DataFrame(wallet_map.values()).sort_values(["rank", "pnl_usdc"], ascending=[True, False])
-    return df.head(top_n).reset_index(drop=True), ""
+def fetch_cursor(
+    get_s: Callable[[], requests.Session], url: str, base_params: dict[str, Any], stats: dict[str, int], lock: threading.Lock,
+    max_pages: int = 6, stop_ts: float | None = None, ts_keys: tuple[str, ...] = ("last_event_at", "timestamp"),
+    start_cursor: str | None = None, min_pnl_stop: float | None = None,
+) -> tuple[list[dict[str, Any]], bool, str | None]:
+    clean = {k: v for k, v in base_params.items() if v is not None}
+    anc = {k: clean[k] for k in ANCHORS if k in clean}
+    params = {**anc, "cursor": start_cursor} if start_cursor else dict(clean)
+    rows, seen, more, nxt, stopped = [], ({start_cursor} if start_cursor else set()), False, None, False
+    for _ in range(max(1, max_pages)):
+        if (pay := fetch_json(get_s, url, params, stats, lock)) is None:
+            break
+        batch = pay if isinstance(pay, list) else (pay.get("data") or pay.get("results") or pay.get("leaderboard") or [])
+        pag = pay.get("pagination") or {} if isinstance(pay, dict) else {}
+        nxt = pag.get("next_cursor") or (pay.get("next_cursor") if isinstance(pay, dict) else None)
+        more = bool(pag.get("has_more", bool(nxt)))
+        if not batch:
+            return rows, False, nxt
+        for r in batch:
+            if stop_ts is not None:
+                t = next((x for k in ts_keys if (x := to_epoch(r.get(k))) is not None), None)
+                if t is not None and t < stop_ts:
+                    stopped = True
+                    continue
+            rows.append(r)
+        if min_pnl_stop is not None and sf(batch[-1].get("pnl") or batch[-1].get("total_pnl")) < min_pnl_stop:
+            stopped = True
+        if stopped or not more or not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        params = {**anc, "cursor": nxt}
+    return rows, (more and not stopped), nxt
 
+# ---------------- CANONICAL LEDGER ----------------
+def _col(df: pd.DataFrame, names: tuple[str, ...], default: Any = None) -> pd.Series:
+    return next((df[n] for n in names if n in df.columns), pd.Series([default] * len(df), index=df.index))
 
-# ======================== LEDGER BUILDER & 4 PILLARS ========================
-def _build_ledger(raw_pos: list[dict[str, Any]], raw_act: list[dict[str, Any]]) -> pd.DataFrame:
+def build_ledger(raw_pos: list[dict[str, Any]], raw_act: list[dict[str, Any]], sells_complete: bool = True, window_days: int = 0, now_ts: float | None = None) -> pd.DataFrame:
     if not raw_pos:
         return pd.DataFrame()
+    df = pd.DataFrame(raw_pos)
+    df["status"] = _col(df, ("status", "_q"), "CLOSED").astype(str).str.upper()
+    for dst, ks in (("condition_id", ("condition_id",)), ("token_id", ("token_id", "asset", "asset_id")), ("event_id", ("event_id",)), ("event_slug", ("event_slug", "slug")), ("outcome", ("outcome",))):
+        df[dst] = _col(df, ks, "").astype(str).str.strip()
+    key = np.where(df["token_id"] != "", df["token_id"] + "|" + df["status"], df["condition_id"] + "|" + df["outcome"].str.lower() + "|" + df["status"])
+    df = df.loc[~pd.Series(key, index=df.index).duplicated(keep="first")].reset_index(drop=True)
 
-    act_by_tid: dict[str, dict[str, Any]] = {}
-    act_by_co: dict[tuple[str, str], dict[str, Any]] = {}
+    df["avg_price"] = pd.to_numeric(_col(df, ("avg_price",)), errors="coerce").fillna(0.0)
+    df["total_size"] = pd.to_numeric(_col(df, ("total_size",)), errors="coerce").fillna(0.0)
+    ec, tc = pd.to_numeric(_col(df, ("entry_cost_usdc",)), errors="coerce").fillna(0.0), pd.to_numeric(_col(df, ("total_cost_usdc",)), errors="coerce").fillna(0.0)
+    rpnl, cv = pd.to_numeric(_col(df, ("realized_pnl",)), errors="coerce").fillna(0.0), pd.to_numeric(_col(df, ("current_value",)), errors="coerce").fillna(0.0)
+    upnl = pd.to_numeric(_col(df, ("unrealized_pnl",)), errors="coerce").fillna(pd.Series(np.where(df["status"] == "OPEN", cv - ec, 0.0), index=df.index)).fillna(0.0)
+    df["total_pnl"] = rpnl + upnl
+    df["pos_first_ts"], df["pos_last_ts"] = to_epoch_series(_col(df, ("first_entry_at", "created_at"))), to_epoch_series(_col(df, ("last_event_at", "updated_at", "timestamp")))
+    for c, v in (("act_buy", 0.0), ("buy_cnt", 0), ("sell_cnt", 0), ("first_buy_ts", np.nan), ("last_exit_ts", np.nan)):
+        df[c] = v
+    if raw_act:
+        a = pd.DataFrame(raw_act)
+        a["tp"], a["sd"] = _col(a, ("type", "activity_type"), "TRADE").astype(str).str.upper(), _col(a, ("side",), "").astype(str).str.upper()
+        a["tk"] = _col(a, ("token_id", "asset", "asset_id"), "").astype(str).str.strip()
+        u = pd.to_numeric(_col(a, ("usdc_size", "amount_usdc", "amount")), errors="coerce").fillna(0.0)
+        a["u"] = np.where(u > 0, u, pd.to_numeric(_col(a, ("price",)), errors="coerce").fillna(0) * pd.to_numeric(_col(a, ("size",)), errors="coerce").fillna(0))
+        a["ts"] = to_epoch_series(_col(a, ("timestamp", "created_at")))
+        for sd, cols, agg in (
+            ("BUY", ["act_buy", "buy_cnt", "first_buy_ts"], dict(act_buy=("u", "sum"), buy_cnt=("u", "count"), first_buy_ts=("ts", "min"))),
+            ("SELL", ["sell_cnt", "last_exit_ts"], dict(sell_cnt=("u", "count"), last_exit_ts=("ts", "max"))),
+        ):
+            sub = a[(a["tp"] == "TRADE") & (a["sd"] == sd) & (a["tk"] != "")]
+            if not sub.empty:
+                df = df.drop(columns=cols).merge(sub.groupby("tk", as_index=False).agg(**agg), left_on="token_id", right_on="tk", how="left").drop(columns=["tk"])
+        for c in ("act_buy", "buy_cnt", "sell_cnt"):
+            df[c] = df[c].fillna(0)
 
-    for a in raw_act:
-        atype = str(a.get("type") or a.get("activity_type") or "").upper()
-        side = str(a.get("side") or "").upper()
-        ts = to_epoch(a.get("timestamp") or a.get("created_at"))
-        usdc = sf(a.get("usdc_size") or a.get("amount_usdc") or a.get("amount"))
-        if usdc <= 0:
-            usdc = sf(a.get("size")) * sf(a.get("price"))
-        tid = str(a.get("asset") or a.get("token_id") or a.get("asset_id") or "").strip()
-        co = (str(a.get("condition_id") or "").strip(), str(a.get("outcome") or "").strip().lower())
-
-        for store, key in ((act_by_tid, tid), (act_by_co, co)):
-            if not key or (isinstance(key, tuple) and not key[0]):
-                continue
-            st_d = store.setdefault(
-                key,
-                {
-                    "buys": 0,
-                    "sells": 0,
-                    "redeems": 0,
-                    "buy_usdc": 0.0,
-                    "buy_ts_w": 0.0,
-                    "first_buy_ts": 0.0,
-                    "last_exit_ts": 0.0,
-                },
-            )
-            if atype == "TRADE" and side == "BUY":
-                st_d["buys"] += 1
-                st_d["buy_usdc"] += usdc
-                if ts:
-                    st_d["buy_ts_w"] += ts * max(usdc, 1.0)
-                    if st_d["first_buy_ts"] == 0.0 or ts < st_d["first_buy_ts"]:
-                        st_d["first_buy_ts"] = ts
-            elif atype == "TRADE" and side == "SELL":
-                st_d["sells"] += 1
-                if ts and ts > st_d["last_exit_ts"]:
-                    st_d["last_exit_ts"] = ts
-            elif atype == "REDEEM":
-                st_d["redeems"] += 1
-                if ts and ts > st_d["last_exit_ts"]:
-                    st_d["last_exit_ts"] = ts
-
-    rows, seen_keys = [], set()
-    ordered_pos = sorted(raw_pos, key=lambda x: 1 if str(x.get("status", "")).upper() == "OPEN" else 0)
-    for p in ordered_pos:
-        cid = str(p.get("condition_id") or "").strip()
-        tid = str(p.get("token_id") or p.get("asset") or p.get("asset_id") or "").strip()
-        outcome = str(p.get("outcome") or "").strip()
-        status = str(p.get("status") or "OPEN").upper()
-        key = (cid, tid or outcome.lower())
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-
-        act = act_by_tid.get(tid) or act_by_co.get((cid, outcome.lower())) or {}
-        avg_p = sf(p.get("avg_price"))
-        cur_sz = sf(p.get("current_size"))
-        entry_cost = sf(p.get("entry_cost_usdc"))
-        true_cost = (
-            entry_cost
-            if entry_cost > 0
-            else (act.get("buy_usdc", 0.0) if act.get("buy_usdc", 0.0) > 0 else cur_sz * avg_p)
-        )
-        # Bắt buộc theo chuẩn Data API v2: total_pnl = realized_pnl + unrealized_pnl
-        total_pnl = sf(p.get("realized_pnl")) + sf(p.get("unrealized_pnl"))
-
-        buys = int(act.get("buys", 0))
-        sells = int(act.get("sells", 0))
-        redeems = int(act.get("redeems", 0))
-        has_act = (buys + sells + redeems) > 0
-
-        hold_h = np.nan
-        if buys > 0 and act.get("buy_ts_w", 0.0) > 0 and act.get("last_exit_ts", 0.0) > 0:
-            vwap_buy_ts = act["buy_ts_w"] / max(act["buy_usdc"], float(buys))
-            if act["last_exit_ts"] > vwap_buy_ts:
-                hold_h = (act["last_exit_ts"] - vwap_buy_ts) / 3600.0
-
-        ev_ts = (
-            to_epoch(p.get("last_event_at"))
-            or to_epoch(p.get("updated_at"))
-            or to_epoch(p.get("created_at"))
-            or (act.get("last_exit_ts") or act.get("first_buy_ts") or None)
-        )
-
-        if status == "OPEN":
-            exit_style = "OPEN"
-        elif not has_act:
-            exit_style = "UNKNOWN"
-        elif sells == 0:
-            exit_style = "HOLD_TO_EXPIRY"
-        elif redeems > 0:
-            exit_style = "PARTIAL_SELL"
-        else:
-            exit_style = "SOLD_EARLY"
-
-        rows.append(
-            {
-                "condition_id": cid,
-                "token_id": tid,
-                "outcome": outcome,
-                "status": status,
-                "avg_price": avg_p,
-                "true_cost": true_cost,
-                "total_pnl": total_pnl,
-                "real_win": total_pnl > 0,
-                "sell_count": sells,
-                "has_act_match": has_act,
-                "hold_hours": hold_h,
-                "exit_style": exit_style,
-                "event_ts": ev_ts if ev_ts else np.nan,
-            }
-        )
-
-    df = pd.DataFrame(rows)
+    pos_c = np.maximum(ec, tc)
+    ts_c = np.where((df["act_buy"] <= 0.05) & (pos_c <= 0.05) & (df["total_size"] > 0) & (df["avg_price"] > 0.001) & (df["avg_price"] <= 1.0), df["total_size"] * df["avg_price"], 0.0)
+    imp_c = np.where((df["avg_price"] > 0.001) & (df["avg_price"] < 0.999) & (rpnl > 0), rpnl * df["avg_price"] / (1.0 - df["avg_price"]), np.where(rpnl < 0, rpnl.abs(), 0.0))
+    df["true_cost"] = np.where(np.maximum(df["act_buy"], pos_c) > 0.05, np.maximum(df["act_buy"], pos_c), np.where(ts_c > 0.05, ts_c, imp_c))
+    df = df[(df["status"] == "OPEN") | (df["total_pnl"].abs() > 1e-6) | (df["true_cost"] > 0.01)].reset_index(drop=True)
     if df.empty:
         return df
 
-    cid_out_cnt = df[df["true_cost"] >= 10.0].groupby("condition_id")["outcome"].nunique()
-    hedged_cids = set(cid_out_cnt[cid_out_cnt >= 2].index) - {""}
-    df["is_hedged"] = df["condition_id"].isin(hedged_cids)
+    df["first_ts"] = df["first_buy_ts"].fillna(df["pos_first_ts"]).fillna(df["pos_last_ts"])
+    df["last_ts"] = df["pos_last_ts"].fillna(df["last_exit_ts"]).fillna(df["first_ts"])
+    exit_t = df["last_exit_ts"].fillna(df["pos_last_ts"])
+    df["hold_hours"] = np.where(df["first_ts"].notna() & exit_t.notna() & (exit_t >= df["first_ts"]), (exit_t - df["first_ts"]) / 3600.0, np.nan)
+    if window_days > 0:
+        cut = (time.time() if now_ts is None else now_ts) - window_days * 86400.0
+        df = df[(df["status"] == "OPEN") | (df["last_ts"] >= cut) | (df["first_ts"] >= cut)].reset_index(drop=True)
+        if df.empty:
+            return df
+
+    # Fix Polymarket v2 bug: unburned total losses appear with status=REDEEMABLE
+    df["is_win"] = np.where(df["status"] == "REDEEMABLE_LOST", False, df["total_pnl"] > 0)
+    df["has_act"] = (df["buy_cnt"] + df["sell_cnt"]) > 0
+    df["is_hold"] = (df["status"] != "OPEN") & (df["sell_cnt"] == 0) & (sells_complete | df["has_act"])
+    df["event_cluster_id"] = np.where(df["event_id"] != "", "ev:" + df["event_id"], np.where(df["event_slug"] != "", "slug:" + df["event_slug"], "cid:" + df["condition_id"]))
+    sig = df[(df["condition_id"] != "") & (df["true_cost"] >= 10.0)]
+    df["is_hedged"] = df["condition_id"].isin(set(sig.groupby("condition_id")["outcome"].nunique().loc[lambda s: s >= 2].index))
     return df
 
+# ---------------- CLOB TRANSFERABILITY + v10.3 COPYABILITY ----------------
+def analyze_clob_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    pre_d, d1m, d5m, clv = [], [], [], []
+    for s in samples:
+        ep, ets = sf(s.get("entry_price")), int(sf(s.get("entry_ts")))
+        pts = sorted([(int(sf(h.get("t"))), sf(h.get("p"))) for h in (s.get("history") or []) if h.get("t") is not None])
+        if not (0.03 <= ep <= 0.97) or ets <= 0 or len(pts) < 3:
+            continue
+        p_pre = next((p for t, p in reversed(pts) if t <= ets), None)
+        p1, p5 = next((p for t, p in pts if t >= ets + 60), None), next((p for t, p in pts if t >= ets + 300), None)
+        if p1 is None:
+            continue
+        nt = [(t, p) for t, p in pts if t >= ets + 60 and 0.03 <= p <= 0.97]
+        p_ref = (next((p for t, p in nt if t >= ets + 3600), None) if (len(nt) >= 2 and nt[len(nt) // 2][0] >= ets + 3600) else (nt[len(nt) // 2][1] if len(nt) >= 2 else None))
+        d1m.append((p1 - ep) * 100.0)
+        if p_pre is not None:
+            pre_d.append((ep - p_pre) * 100.0)
+        if p5 is not None:
+            d5m.append((p5 - ep) * 100.0)
+        if p_ref is not None:
+            clv.append((p_ref - p1) * 100.0)
+    n = len(d1m)
+    med1, med_clv = (round(float(np.median(d1m)), 2) if n else None), (round(float(np.median(clv)), 2) if clv else None)
+    mk, sn = (round(sum(x < -0.5 for x in pre_d) / len(pre_d) * 100.0, 1) if pre_d else None), (round(sum(x > 2.0 for x in d1m) / n * 100.0, 1) if n else None)
+    cls = "INSUFFICIENT" if (n < 3 or med1 is None) else ("LATENCY_SNIPER" if (med1 > 2.0 or (sn or 0) >= 45) else ("PASSIVE_MAKER" if (mk or 0) >= 55 else ("SLOW_ALPHA" if (med1 <= 1.0 and (med_clv is None or med_clv >= 0)) else "MODERATE_LAG")))
+    return dict(n_samples=n, med_drift_1m_c=med1, med_drift_5m_c=round(float(np.median(d5m)), 2) if d5m else None, med_clv_60s_c=med_clv, maker_ratio_pct=mk, sniper_pct=sn, execution_class=cls)
 
-def _evaluate_4_pillars(
-    pos_df: pd.DataFrame,
-    cfg: dict[str, Any],
-    cat_code: str,
-    z_min_dyn: float,
-    evt_max_z: float,
-) -> dict[str, Any]:
-    settled = pos_df[pos_df["status"] != "OPEN"].copy()
-    open_df = pos_df[pos_df["status"] == "OPEN"].copy()
+def probe_clob(get_s: Callable[[], requests.Session], raw_act: list[dict[str, Any]], stats: dict[str, int], lock: threading.Lock, max_samples: int = 12) -> dict[str, Any]:
+    now_t = time.time()
+    buys = sorted([(int(ts), str(a.get("token_id") or a.get("asset") or "").strip(), sf(a.get("price"))) for a in raw_act if str(a.get("side") or "").upper() == "BUY" and 0.03 <= sf(a.get("price")) <= 0.97 and (ts := to_epoch(a.get("timestamp"))) and ts <= now_t - 360], reverse=True)
+    seen: set[str] = set()
+    picked = [(ts, tk, ep) for ts, tk, ep in buys if tk and not (tk in seen or seen.add(tk))][:max_samples]
+    if not picked:
+        return analyze_clob_samples([])
+    def _one(b: tuple[int, str, float]) -> dict[str, Any]:
+        ts, tk, ep = b
+        pay = fetch_json(get_s, CLOB_HIST, {"market": tk, "startTs": ts - 300, "endTs": ts + 7200, "fidelity": 1}, stats, lock, attempts=2)
+        return dict(entry_ts=ts, entry_price=ep, history=(pay.get("history") if isinstance(pay, dict) else []) or [])
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        return analyze_clob_samples(list(ex.map(_one, picked)))
+
+def build_event_episodes(settled: pd.DataFrame, delay_c: float = 0.0) -> pd.DataFrame:
+    sub = settled[settled["true_cost"] > 0.05]
+    if sub.empty:
+        return pd.DataFrame()
+    c, pnl, p = sub["true_cost"].to_numpy("float64"), sub["total_pnl"].to_numpy("float64"), sub["avg_price"].clip(0.02, 0.98).to_numpy("float64")
+    pnl_adj = np.maximum(0.0, c + pnl) * (p / np.minimum(0.995, p + max(0.0, delay_c) / 100.0)) - c
+    ep = pd.DataFrame({"ev": sub["event_cluster_id"].to_numpy(), "c": c, "pa": pnl_adj, "ts": sub["last_ts"].fillna(sub["first_ts"]).to_numpy("float64")}).groupby("ev", sort=False).agg(ev_cost=("c", "sum"), ev_pnl_adj=("pa", "sum"), ev_ts=("ts", "max")).reset_index()
+    if len(ep) >= 10 and not (kept := ep[ep["ev_cost"] >= min(5.0, max(1.0, 0.05 * float(ep["ev_cost"].median())))]).empty:
+        ep = kept.reset_index(drop=True)
+    ep["ev_roi_adj"] = (ep["ev_pnl_adj"] / ep["ev_cost"]).clip(-1.0, 8.0)
+    return ep
+
+def score_wallet(df: pd.DataFrame, cfg: dict[str, Any], z_min: float, clob_probe: dict[str, Any] | None = None, sells_complete: bool = True, now_ts: float | None = None) -> dict[str, Any]:
+    settled = df[df["status"] != "OPEN"] if not df.empty else pd.DataFrame()
+    open_df = df[df["status"] == "OPEN"] if not df.empty else pd.DataFrame()
     if settled.empty:
-        return {
-            "gates": 0,
-            "verdict": "❌ KHÔNG CÓ KÈO ĐÓNG",
-            "maturity": "🌱 Rising (?T)",
-            "flags": "Chưa có vị thế đã đóng",
-            "z_score": 0.0,
-            "deflated_z": -evt_max_z,
-        }
-
-    now_ts = time.time()
-    min_size_req = float(cfg["min_med_pos_weather"] if cat_code == "WEATHER" else cfg["min_med_pos_other"])
-
-    # Lưới 1: Median Size 30 ngày gần nhất (fallback toàn tập nếu < 10 kèo có timestamp trong 30d)
-    recent_30d = settled[settled["event_ts"].notna() & (settled["event_ts"] >= now_ts - 30 * 86400)]
-    if len(recent_30d) >= 10:
-        med_pos = float(recent_30d["true_cost"].median())
-        size_scope = "30d"
-    else:
-        med_pos = float(settled["true_cost"].median())
-        size_scope = "all"
-
-    matched = settled[settled["has_act_match"]]
-    n_matched = len(matched)
-    valid_hold = matched["hold_hours"].dropna()
-    med_hold = float(valid_hold.median()) if len(valid_hold) >= 5 else np.nan
-    live_cap_pct = (
-        float(matched.loc[matched["hold_hours"] < cfg["live_cutoff_hours"], "true_cost"].sum())
-        / max(float(matched["true_cost"].sum()), 1.0)
-        * 100.0
-        if len(valid_hold) >= 5
-        else 0.0
-    )
-
-    f1: list[str] = []
-    if med_pos < min_size_req:
-        f1.append(f"Size({size_scope}) ${med_pos:.0f}<${min_size_req:.0f}")
-    if n_matched < cfg["min_act_matched"]:
-        f1.append(f"ActMatch {n_matched}<{cfg['min_act_matched']}")
-    if not np.isnan(med_hold) and med_hold < cfg["min_hold_hours"]:
-        f1.append(f"Hold {med_hold:.1f}h<{cfg['min_hold_hours']}h")
-    if live_cap_pct > cfg["max_live_cap_pct"]:
-        f1.append(f"Live {live_cap_pct:.0f}%>{cfg['max_live_cap_pct']:.0f}%")
-    g1_ok = len(f1) == 0
-
-    # Lưới 2: Giữ ĐỒNG THỜI cả Zero-Sell (số kèo) & REDEEM PnL (tỷ trọng lãi)
-    zero_sell_pct = float((matched["sell_count"] == 0).mean() * 100.0) if n_matched > 0 else 0.0
-    matched_pos_pnl = float(matched.loc[matched["total_pnl"] > 0, "total_pnl"].sum())
-    hold_pos_pnl = float(
-        matched.loc[(matched["exit_style"] == "HOLD_TO_EXPIRY") & (matched["total_pnl"] > 0), "total_pnl"].sum()
-    )
-    redeem_pnl_pct = (hold_pos_pnl / matched_pos_pnl * 100.0) if matched_pos_pnl > 0 else 0.0
-
-    f2: list[str] = []
-    if zero_sell_pct < cfg["min_zero_sell_pct"]:
-        f2.append(f"ZeroSell {zero_sell_pct:.0f}%<{cfg['min_zero_sell_pct']:.0f}%")
-    if redeem_pnl_pct < cfg["min_hold_redeem"]:
-        f2.append(f"REDEEM {redeem_pnl_pct:.0f}%<{cfg['min_hold_redeem']:.0f}%")
-    g2_ok = len(f2) == 0
-
-    # Lưới 3: True Edge, ROI & Z-score động theo N (gom cụm theo condition_id)
-    tot_cost = float(settled["true_cost"].sum())
-    tot_pnl = float(settled["total_pnl"].sum())
-    roi_pct = (tot_pnl / tot_cost * 100.0) if tot_cost > 0 else 0.0
-
-    p_clip = settled["avg_price"].clip(0.02, 0.98)
-    w_entry = float((p_clip * settled["true_cost"]).sum() / max(tot_cost, 1.0)) * 100.0
-    w_wr = float((settled["real_win"].astype(float) * settled["true_cost"]).sum() / max(tot_cost, 1.0)) * 100.0
-    cap_edge = w_wr - w_entry
-
-    settled["_std_row"] = settled["true_cost"].clip(lower=0.0) * np.sqrt((1.0 - p_clip) / p_clip)
-    grp_cid = settled.groupby("condition_id", dropna=False).agg(pnl=("total_pnl", "sum"), std=("_std_row", "sum"))
-    denom = float(np.sqrt((grp_cid["std"] ** 2).sum()))
-    z_score = (tot_pnl / denom) if denom > 0 else 0.0
-    deflated_z = z_score - evt_max_z
-
-    f3: list[str] = []
-    if roi_pct < cfg["min_true_roi"]:
-        f3.append(f"ROI {roi_pct:+.1f}%<{cfg['min_true_roi']:.1f}%")
-    if cap_edge < cfg["min_cap_edge"]:
-        f3.append(f"Edge {cap_edge:+.1f}%<+{cfg['min_cap_edge']:.1f}%")
-    if z_score < z_min_dyn:
-        f3.append(f"Z {z_score:.2f}<{z_min_dyn:.2f}")
-    g3_ok = len(f3) == 0
-
-    # Lưới 4: Dải 20–80%, chặn >=85¢, Hedge, exTop5, OPEN PnL (KHÔNG chặn cứng theo tháng)
-    core_cost = float(settled.loc[(settled["avg_price"] >= 0.20) & (settled["avg_price"] <= 0.80), "true_cost"].sum())
-    core_pct = core_cost / max(tot_cost, 1.0) * 100.0
-    high_fav_pct = float(settled.loc[settled["avg_price"] >= 0.85, "true_cost"].sum()) / max(tot_cost, 1.0) * 100.0
-    hedged_pct = float(settled.loc[settled["is_hedged"], "true_cost"].sum()) / max(tot_cost, 1.0) * 100.0
-    top5_pnl = float(settled.nlargest(5, "total_pnl")["total_pnl"].sum())
-    ex_top5 = tot_pnl - top5_pnl
-    open_pnl = float(open_df["total_pnl"].sum()) if not open_df.empty else 0.0
-    open_baghold = cfg["require_open_net_positive"] and (open_pnl < -0.35 * max(tot_pnl, 1.0))
-
-    f4: list[str] = []
-    if w_entry > cfg["max_w_entry"]:
-        f4.append(f"WEntry {w_entry:.0f}¢>{cfg['max_w_entry']:.0f}¢")
-    if core_pct < cfg["min_core_band"]:
-        f4.append(f"Core20-80 {core_pct:.0f}%<{cfg['min_core_band']:.0f}%")
-    if high_fav_pct > cfg["max_high_fav"]:
-        f4.append(f"≥85¢ {high_fav_pct:.0f}%>{cfg['max_high_fav']:.0f}%")
-    if hedged_pct > cfg["max_hedged_pct"]:
-        f4.append(f"Hedge {hedged_pct:.0f}%>{cfg['max_hedged_pct']:.0f}%")
-    if cfg["require_ex_top5"] and ex_top5 <= 0:
-        f4.append(f"exTop5 ${ex_top5:+,.0f}≤0")
-    if open_baghold:
-        f4.append(f"Gồng lỗ OPEN ${open_pnl:+,.0f}")
-    g4_ok = len(f4) == 0
-
-    ts_valid = settled["event_ts"].dropna()
-    if len(ts_valid) >= 10:
-        months = pd.to_datetime(ts_valid, unit="s", utc=True).dt.strftime("%Y-%m")
-        m_pnl = settled.loc[ts_valid.index].groupby(months)["total_pnl"].sum()
-        n_months = len(m_pnl)
-        pos_months = int((m_pnl > 0).sum())
-        if n_months >= 3 and pos_months >= 3:
-            maturity = f"🏆 Mature ({pos_months}/{n_months}T)"
-        elif n_months >= 2 and pos_months >= 2:
-            maturity = f"🌿 Growing ({pos_months}/{n_months}T)"
-        else:
-            maturity = f"🌱 Rising ({pos_months}/{n_months}T)"
-    else:
-        maturity = "🌱 Rising (?T)"
-
-    gates = int(g1_ok) + int(g2_ok) + int(g3_ok) + int(g4_ok)
-    all_flags = f1 + f2 + f3 + f4
-    if gates == 4:
-        verdict = "🟢 ĐẠT CHUẨN 4/4"
-    elif gates == 3:
-        verdict = "🟡 SÁT CHUẨN 3/4"
-    else:
-        verdict = f"⚪ RỚT ({gates}/4)"
-
-    hold_str = f"{med_hold:.1f}h" if not np.isnan(med_hold) else "—"
-    return {
-        "gates": gates,
-        "verdict": verdict,
-        "maturity": maturity,
-        "med_pos": round(med_pos, 1),
-        "n_settled": len(settled),
-        "hold_redeem": f"{hold_str} • ZS {zero_sell_pct:.0f}% • RD {redeem_pnl_pct:.0f}%",
-        "pnl_disp": f"${tot_pnl:+,.0f} ({roi_pct:+.1f}%)",
-        "edge_z": f"{cap_edge:+.1f}% | Z={z_score:.2f} (Δ{deflated_z:+.2f})",
-        "z_score": round(z_score, 3),
-        "deflated_z": round(deflated_z, 3),
-        "flags": " • ".join(all_flags) if all_flags else "Pass 4/4",
-    }
-
-
-# ======================== 3-TIER FAIL-FAST PIPELINE ========================
-def _worker_tier1(wallet: str) -> tuple[str, list[dict[str, Any]]]:
-    acts, _ = fetch_v2_cursor(ACTIVITY_URL, {"user": wallet, "limit": 100}, max_pages=1)
-    return wallet, acts
-
-
-def _worker_tier2(wallet: str) -> tuple[str, dict[str, Any]]:
-    snap: dict[str, Any] = {}
-    for st_name in ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST"):
-        rows, more = fetch_v2_cursor(
-            POSITIONS_URL, {"user": wallet, "status": st_name, "limit": 500}, max_pages=1
-        )
-        for r in rows:
-            r.setdefault("status", st_name)
-        snap[st_name] = {"rows": rows, "has_more": more}
-    return wallet, snap
-
-
-def _worker_tier3(
-    wallet: str, t2_snap: dict[str, Any], max_act_pages: int, max_markets: int
-) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool]:
-    max_pos_pages = max(2, math.ceil(max_markets / 500))
-    all_pos: list[dict[str, Any]] = []
-    is_truncated = False
-
-    for st_name in ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST"):
-        if t2_snap.get(st_name, {}).get("has_more", False):
-            rows, still_more = fetch_v2_cursor(
-                POSITIONS_URL,
-                {"user": wallet, "status": st_name, "limit": 500},
-                max_pages=max_pos_pages,
-                max_items=max_markets,
-            )
-            if still_more:
-                is_truncated = True
-            for r in rows:
-                r.setdefault("status", st_name)
-            all_pos.extend(rows)
-        else:
-            all_pos.extend(t2_snap.get(st_name, {}).get("rows", []))
-
-    open_rows, _ = fetch_v2_cursor(
-        POSITIONS_URL, {"user": wallet, "status": "OPEN", "limit": 500}, max_pages=3, max_items=1500
-    )
-    for r in open_rows:
-        r.setdefault("status", "OPEN")
-    all_pos.extend(open_rows)
-
-    full_act, _ = fetch_v2_cursor(
-        ACTIVITY_URL, {"user": wallet, "limit": 500}, max_pages=max_act_pages
-    )
-    return wallet, all_pos, full_act, is_truncated
-
-
-def run_finder_v8(
-    cat_code: str,
-    rng_code: str,
-    order_by: str,
-    top_n: int,
-    include_vol_merge: bool,
-    cfg: dict[str, Any],
-    workers: int,
-    cache: DiskCache,
-    progress_cb: Callable[[float, str], None],
-) -> dict[str, Any]:
-    t0 = time.perf_counter()
-
-    # ---- BƯỚC 1: LEADERBOARD ----
-    progress_cb(0.05, f"⏳ Bước 1: Kéo Top {top_n} Leaderboard ({cat_code} • {rng_code})...")
-    df_lb, lb_err = step1_fetch_leaderboard(cat_code, rng_code, order_by, top_n, include_vol_merge, workers)
-    if df_lb.empty:
-        return {"error": f"Không kéo được Leaderboard từ Data API v2 ({lb_err})."}
-
-    total_lb = len(df_lb)
-    z_min_dyn, evt_max_z = calc_dynamic_z_min(total_lb, strict=bool(cfg["z_strict"]))
-
-    skipped: list[dict[str, Any]] = []
-    s1_pass: list[dict[str, Any]] = []
-    for row in df_lb.to_dict("records"):
-        if row["pnl_usdc"] < cfg["min_net_pnl"]:
-            skipped.append(
-                {**row, "gate": "Bước 1: Bề mặt", "reason": f"PnL ${row['pnl_usdc']:,.0f} < ${cfg['min_net_pnl']:,.0f}"}
-            )
-        elif row["pnl_to_ui_vol_pct"] < cfg["min_pv_pct"]:
-            skipped.append(
-                {**row, "gate": "Bước 1: Bề mặt", "reason": f"P/V {row['pnl_to_ui_vol_pct']:.1f}% < {cfg['min_pv_pct']:.1f}%"}
-            )
-        else:
-            s1_pass.append(row)
-
-    drop_s1 = len(skipped)
-    cache_writes: list[tuple[str, Any]] = []
-
-    # ---- TẦNG 1 (FAIL-FAST): ĐỘ TƯƠI & DIỆT SỚM BÁN NON ----
-    t1_map: dict[str, list[dict[str, Any]]] = {}
-    t1_todo: list[str] = []
-    for r in s1_pass:
-        c_val = cache.get(f"t1_act:{r['wallet']}")
-        if c_val is not None:
-            t1_map[r["wallet"]] = c_val
-        else:
-            t1_todo.append(r["wallet"])
-
-    if t1_todo:
-        done = 0
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_worker_tier1, w) for w in t1_todo]
-            for fut in as_completed(futs):
-                w, acts = fut.result()
-                t1_map[w] = acts
-                if acts:
-                    cache_writes.append((f"t1_act:{w}", acts))
-                done += 1
-                progress_cb(
-                    0.15 + 0.25 * (done / len(t1_todo)),
-                    f"⚡ Tầng 1 (Fail-Fast): Sàng độ tươi & bán non {done}/{len(t1_todo)} ví...",
-                )
-
-    t1_pass: list[dict[str, Any]] = []
-    now_ts = time.time()
-    quick_zs_floor = max(35.0, float(cfg["min_zero_sell_pct"]) - 20.0)
-
-    for row in s1_pass:
-        w = row["wallet"]
-        acts = t1_map.get(w, [])
-        ts_list = [to_epoch(a.get("timestamp") or a.get("created_at")) for a in acts]
-        valid_ts = [t for t in ts_list if t is not None]
-        if not valid_ts:
-            skipped.append({**row, "gate": "Tầng 1: Ngừng hoạt động", "reason": "Không có Activity gần đây"})
-            continue
-
-        days_inactive = max(0.0, (now_ts - max(valid_ts)) / 86400.0)
-        if days_inactive > cfg["max_inactive_days"]:
-            skipped.append(
-                {**row, "gate": "Tầng 1: Độ tươi", "reason": f"Ngừng đánh {days_inactive:.1f}d > {cfg['max_inactive_days']:.0f}d"}
-            )
-            continue
-
-        cid_sells: dict[str, int] = {}
-        for a in acts:
-            cid = str(a.get("condition_id") or "").strip()
-            if not cid:
-                continue
-            cid_sells.setdefault(cid, 0)
-            if str(a.get("type") or "").upper() == "TRADE" and str(a.get("side") or "").upper() == "SELL":
-                cid_sells[cid] += 1
-
-        if len(cid_sells) >= 10:
-            q_zs = sum(1 for v in cid_sells.values() if v == 0) / len(cid_sells) * 100.0
-            if q_zs < quick_zs_floor:
-                skipped.append(
-                    {
-                        **row,
-                        "gate": "Tầng 1: Bán sớm",
-                        "reason": f"Quick Zero-Sell {q_zs:.0f}% < {quick_zs_floor:.0f}% (Lướt sóng)",
-                    }
-                )
-                continue
-
-        t1_pass.append(row)
-
-    drop_t1 = len(s1_pass) - len(t1_pass)
-
-    # ---- TẦNG 2 (FAIL-FAST): SNAPSHOT POSITIONS ----
-    t2_snaps: dict[str, dict[str, Any]] = {}
-    t2_todo: list[str] = []
-    for r in t1_pass:
-        c_val = cache.get(f"t2_snap:{r['wallet']}")
-        if c_val is not None:
-            t2_snaps[r["wallet"]] = c_val
-        else:
-            t2_todo.append(r["wallet"])
-
-    if t2_todo:
-        done = 0
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_worker_tier2, w) for w in t2_todo]
-            for fut in as_completed(futs):
-                w, snap = fut.result()
-                t2_snaps[w] = snap
-                cache_writes.append((f"t2_snap:{w}", snap))
-                done += 1
-                progress_cb(
-                    0.45 + 0.25 * (done / len(t2_todo)),
-                    f"⚡ Tầng 2 (Fail-Fast): Soi nhanh sổ lệnh {done}/{len(t2_todo)} ví...",
-                )
-
-    t2_pass: list[dict[str, Any]] = []
-    for row in t1_pass:
-        w = row["wallet"]
-        snap = t2_snaps.get(w, {})
-        all_snap_rows = (
-            snap.get("CLOSED", {}).get("rows", [])
-            + snap.get("REDEEMABLE", {}).get("rows", [])
-            + snap.get("REDEEMABLE_LOST", {}).get("rows", [])
-        )
-        any_more = any(snap.get(k, {}).get("has_more", False) for k in ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST"))
-
-        if not any_more and len(all_snap_rows) < cfg["min_markets"]:
-            skipped.append(
-                {**row, "gate": "Tầng 2: Cỡ mẫu", "reason": f"Chỉ có {len(all_snap_rows)} < {cfg['min_markets']} kèo đóng"}
-            )
-            continue
-
-        if not any_more:
-            quick_pnl = sum(sf(p.get("realized_pnl")) + sf(p.get("unrealized_pnl")) for p in all_snap_rows)
-            if quick_pnl <= 0:
-                skipped.append({**row, "gate": "Tầng 2: Âm ROI", "reason": f"Net PnL sổ cái ${quick_pnl:+,.0f} ≤ 0"})
-                continue
-
-        t2_pass.append(row)
-
-    drop_t2 = len(t1_pass) - len(t2_pass)
-
-    # ---- TẦNG 3 (DEEP AUDIT & ANTI-TRUNCATION): CHỈ CHẠY CHO NHÓM SỐNG SÓT ----
-    t3_data: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], bool]] = {}
-    t3_todo: list[str] = []
-    for r in t2_pass:
-        c_val = cache.get(f"t3_v83:{r['wallet']}")
-        if c_val is not None:
-            t3_data[r["wallet"]] = (c_val["pos"], c_val["act"], bool(c_val.get("truncated", False)))
-        else:
-            t3_todo.append(r["wallet"])
-
-    if t3_todo:
-        done = 0
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [
-                ex.submit(_worker_tier3, w, t2_snaps[w], int(cfg["max_act_pages"]), int(cfg["max_markets"]))
-                for w in t3_todo
-            ]
-            for fut in as_completed(futs):
-                w, full_pos, full_act, is_tr = fut.result()
-                t3_data[w] = (full_pos, full_act, is_tr)
-                if full_pos:
-                    cache_writes.append((f"t3_v83:{w}", {"pos": full_pos, "act": full_act, "truncated": is_tr}))
-                done += 1
-                progress_cb(
-                    0.72 + 0.26 * (done / len(t3_todo)),
-                    f"🔬 Tầng 3 (Kiểm toán 4 Lưới): Tải sâu {done}/{len(t3_todo)} ví tinh lọc...",
-                )
-
-    if cache_writes:
-        cache.set_many(cache_writes)
-
-    candidates: list[dict[str, Any]] = []
-    for row in t2_pass:
-        w = row["wallet"]
-        full_pos, full_act, is_tr = t3_data.get(w, ([], [], False))
-        settled_cnt = sum(1 for p in full_pos if str(p.get("status") or "").upper() != "OPEN")
-        if is_tr or settled_cnt > int(cfg["max_markets"]):
-            skipped.append(
-                {
-                    **row,
-                    "gate": "Tầng 3: Chặn Bot / Cắt cụt",
-                    "reason": f"Vượt trần > {int(cfg['max_markets']):,} kèo đóng (Tránh thiên lệch cắt cụt)",
-                }
-            )
-            continue
-
-        ledger = _build_ledger(full_pos, full_act)
-        ev = _evaluate_4_pillars(ledger, cfg, cat_code, z_min_dyn, evt_max_z)
-        if ev["gates"] >= 3:
-            candidates.append(
-                {
-                    "rank": row["rank"],
-                    "verdict": ev["verdict"],
-                    "maturity": ev["maturity"],
-                    "user_name": row["user_name"],
-                    "wallet": w,
-                    "med_pos": ev["med_pos"],
-                    "n_settled": ev["n_settled"],
-                    "hold_redeem": ev["hold_redeem"],
-                    "pnl_disp": ev["pnl_disp"],
-                    "edge_z": ev["edge_z"],
-                    "profile_url": row["profile_url"],
-                    "flags": ev["flags"],
-                    "_gates": ev["gates"],
-                    "_deflated_z": ev["deflated_z"],
-                }
-            )
-        else:
-            skipped.append({**row, "gate": f"Tầng 3 ({ev['gates']}/4)", "reason": ev["flags"]})
-
-    cand_df = pd.DataFrame(candidates)
-    if not cand_df.empty:
-        cand_df = cand_df.sort_values(["_gates", "_deflated_z"], ascending=[False, False]).reset_index(drop=True)
-
-    return {
-        "cand_df": cand_df,
-        "skipped_df": pd.DataFrame(skipped),
-        "meta": {
-            "cat": cat_code,
-            "rng": rng_code,
-            "total_lb": total_lb,
-            "drop_s1": drop_s1,
-            "drop_t1": drop_t1,
-            "drop_t2": drop_t2,
-            "t3_audited": len(t2_pass),
-            "z_min_dyn": z_min_dyn,
-            "evt_max_z": evt_max_z,
-            "elapsed": round(time.perf_counter() - t0, 1),
-            "scanned_at": datetime.now(VN_TZ).strftime("%H:%M:%S • %d/%m/%Y"),
-        },
-    }
-
-
-# ======================== STREAMLIT UI ========================
-cache_mgr = DiskCache()
-if "scan_pack_v8" not in st.session_state:
-    st.session_state["scan_pack_v8"] = None
-
-with st.sidebar:
-    st.header("🔒 Chế Độ Lọc (v8.3 Anti-Overfit)")
-    preset_name = st.radio("Bộ luật khóa cứng:", options=list(STRATEGY_PRESETS.keys()), index=1)
-    cfg = STRATEGY_PRESETS[preset_name]
-
-    workers_in = st.slider(
-        "Số luồng song song",
-        min_value=8,
-        max_value=36,
-        value=DEFAULT_WORKERS,
-        step=4,
-        help="20–28 là tối ưu trên lõi requests. Giảm nếu gặp HTTP 429.",
-    )
-
-    st.divider()
-    st.markdown(
-        f"""
-* **Bề mặt:** PnL ≥ `${cfg['min_net_pnl']:,.0f}` • P/V ≥ `{cfg['min_pv_pct']}%`
-* **Tầng 1 (Fail-Fast):** Nghỉ ≤ `{int(cfg['max_inactive_days'])}d` • Diệt bán non sớm
-* **Chống Cắt Cụt:** Loại thẳng ví vượt trần `>{int(cfg['max_markets']):,}` kèo đóng
-* **Lưới 1 (Size 30d):** Weather ≥ `${cfg['min_med_pos_weather']:.0f}` • Khác ≥ `${cfg['min_med_pos_other']:.0f}` • Hold ≥ `{cfg['min_hold_hours']}h`
-* **Lưới 2 (Hold):** Zero-Sell ≥ `{cfg['min_zero_sell_pct']:.0f}%` **VÀ** REDEEM ≥ `{cfg['min_hold_redeem']:.0f}%`
-* **Lưới 3 (Edge):** ROI ≥ `{cfg['min_true_roi']}%` • Edge ≥ `+{cfg['min_cap_edge']}%` • **Z động theo Top N**
-* **Lưới 4 (Rủi ro):** Dải `20–80%` ≥ `{cfg['min_core_band']:.0f}%` • Chặn `≥85¢`, Hedge, `exTop5 ≤ 0` • **Nhãn Mature/Rising**
-        """
-    )
-
-    st.divider()
-    cached_cnt = cache_mgr.count()
-    st.caption(f"💾 SQLite Disk Cache (TTL 12h): **{cached_cnt:,}** bản ghi")
-    if cached_cnt > 0 and st.button("🧹 Xóa SQLite Cache", use_container_width=True):
-        cache_mgr.clear()
-        st.toast("Đã dọn sạch SQLite Cache!")
-        st.rerun()
-
-st.title("⚡ Polymarket Pro Wallet Finder v8.3 (Fast 3-Tier)")
-
-with st.expander("📖 Kiến trúc Phễu 3 Tầng & Chống Cắt Cụt (Chỉ đọc)", expanded=False):
-    g1, g2, g3, g4 = st.columns(4)
-    g1.markdown(
-        "**1. Phễu Fail-Fast (>10x)**\n"
-        "- Chạy trên lõi `requests` 24 luồng ổn định\n"
-        "- Tầng 1 diệt ví ngủ đông & lướt sóng\n"
-        "- Tầng 3 loại thẳng ví vượt trần `4,000` kèo (chống cắt cụt)"
-    )
-    g2.markdown(
-        "**2. Z-Score Động theo N**\n"
-        "- Tự tính nhiễu cực đại $\\mathbb{E}[\\max Z \\mid H_0]$\n"
-        "- Quét càng sâu (Top 500–1,000), sàn Z tự nâng\n"
-        "- Xếp hạng theo **Deflated Z**"
-    )
-    g3.markdown(
-        "**3. Giữ nguyên 2 chân Lưới 2**\n"
-        "- Zero-Sell (theo số kèo) chặn lướt sóng\n"
-        "- REDEEM PnL (theo $) chặn ăn tiền từ bán non\n"
-        "- Đảm bảo 100% copy được kiểu Hold-to-Expiry"
-    )
-    g4.markdown(
-        "**4. Nhãn Mature / Rising**\n"
-        "- Không bóp chết ví đang lên ở cửa Finder\n"
-        "- Gắn nhãn `🏆 Mature`, `🌿 Growing`, `🌱 Rising`\n"
-        "- Bắt buộc qua **Backtest Extractor** trước khi xuống tiền"
-    )
-
-c1, c2, c3, c4, c5, c6 = st.columns([2.0, 1.3, 0.9, 1.0, 1.1, 1.4])
-cat_lbl = c1.selectbox("Category", options=list(CATEGORY_OPTIONS.keys()), index=0)
-rng_lbl = c2.selectbox("Range", options=list(RANGE_OPTIONS.keys()), index=3)
-order_by = c3.selectbox("Xếp hạng", options=["PNL", "VOL"], index=0)
-top_n = c4.number_input("Top N", min_value=20, max_value=1000, value=500, step=50)
-merge_vol = c5.checkbox("Gộp PNL+VOL", value=False, help="Quét gộp cả bảng PNL và VOL để đỡ sót ví")
-c6.markdown("<div style='height: 28px'></div>", unsafe_allow_html=True)
-run_btn = c6.button("🚀 QUÉT NHANH", type="primary", use_container_width=True)
-
-z_preview, em_preview = calc_dynamic_z_min(int(top_n), strict=bool(cfg["z_strict"]))
-st.caption(
-    f"📐 **Ngưỡng chống Overfit tự động cho Top {int(top_n)}:** "
-    f"Nhiễu cực đại kỳ vọng `E[max Z] = {em_preview:.2f}` ➔ Sàn duyệt tự động **`Z ≥ {z_preview:.2f}`**"
-)
-
-if run_btn:
-    cat_code = CATEGORY_OPTIONS[cat_lbl]
-    rng_code = RANGE_OPTIONS[rng_lbl]
-    pbar = st.progress(0.02, text="Khởi động bộ quét đa luồng Fail-Fast...")
-
-    def _ui_progress(pct: float, msg: str) -> None:
-        pbar.progress(min(0.99, max(0.01, pct)), text=msg)
+        return dict(copy_verdict="REJECT", hygiene_ok=False, hygiene_fails=["no_settled"], copyability_score=0.0, roi_pct=0.0, shrunk_log_g_pct=0.0, shrunk_log_g_lcb_pct=-5.0)
+    ref_now, pool = (time.time() if now_ts is None else now_ts), (settled if sells_complete else settled[settled["has_act"]])
+    tot_c, tot_p = float(settled["true_cost"].sum()), float(settled["total_pnl"].sum())
+    roi = (tot_p / tot_c * 100.0) if tot_c > 0 else 0.0
+    p_c, c_a = settled["avg_price"].clip(0.02, 0.98), settled["true_cost"].clip(lower=0.0)
+    rp = np.clip(p_c * (1.0 + np.where(c_a > 0.05, settled["total_pnl"] / c_a.replace(0, np.nan), 0.0)), 0.0, 1.0)
+    cap_edge = float(((rp - p_c) * c_a).sum() / max(tot_c, 1.0) * 100.0)
+    denom = float(np.sqrt((pd.DataFrame({"g": settled["event_cluster_id"], "s": c_a * np.sqrt((1 - p_c) / p_c)}).groupby("g", sort=False)["s"].sum() ** 2).sum()))
+    ev_z = tot_p / denom if denom > 0 else 0.0
+    vh = pool["hold_hours"].dropna() if len(pool["hold_hours"].dropna()) >= 5 else settled["hold_hours"].dropna()
+    med_hold = round(float(vh.median()), 2) if len(vh) >= 5 else None
+    hp = settled[settled["hold_hours"].notna()]
+    live_pct = float(hp.loc[hp["hold_hours"] < 1.5, "true_cost"].sum() / max(float(hp["true_cost"].sum()), 1.0) * 100.0) if med_hold is not None else 100.0
+    zs_pct = float((pool["sell_cnt"] == 0).mean() * 100.0) if len(pool) else 0.0
+    pos_p = float(pool.loc[pool["total_pnl"] > 0, "total_pnl"].sum())
+    rd_pct = float(pool.loc[pool["is_hold"] & (pool["total_pnl"] > 0), "total_pnl"].sum() / pos_p * 100.0) if pos_p > 0 else 0.0
+    core_pct = float(settled.loc[(settled["avg_price"] >= 0.20) & (settled["avg_price"] <= 0.80), "true_cost"].sum() / max(tot_c, 1.0) * 100.0)
+    fav_pct = float(settled.loc[settled["avg_price"] >= 0.85, "true_cost"].sum() / max(tot_c, 1.0) * 100.0)
+    hedge_pct = float(settled.loc[settled["is_hedged"], "true_cost"].sum() / max(tot_c, 1.0) * 100.0)
+    ex5 = tot_p - float(settled.nlargest(5, "total_pnl")["total_pnl"].sum())
+    baghold = (float(open_df["total_pnl"].sum()) if not open_df.empty else 0.0) < -0.35 * max(tot_p, 1.0)
+
+    pr = clob_probe or {}
+    cn, d1m, clv, mk, ec = int(pr.get("n_samples") or 0), pr.get("med_drift_1m_c"), pr.get("med_clv_60s_c"), pr.get("maker_ratio_pct"), str(pr.get("execution_class") or "INSUFFICIENT")
+    delay_c = round(min(10.0, max(0.0, float(d1m))) + (1.5 if (mk or 0) >= 55 else (0.5 if (mk or 0) >= 40 else 0.0)), 2) if (cn >= 3 and d1m is not None) else 1.0
+    ep = build_event_episodes(settled, delay_c=delay_c)
+    n_ev, med_ev = len(ep), (round(float(ep["ev_cost"].median()), 2) if len(ep) else 0.0)
+    g_adj = np.log(np.clip(1.0 + 0.05 * ep["ev_roi_adj"].to_numpy("float64"), 0.01, None)) if n_ev else np.array([0.0])
+    w_eb = n_ev / (n_ev + 20.0)
+    shrunk_g = float(w_eb * g_adj.mean() * 100.0) if n_ev else 0.0
+    shrunk_lcb = shrunk_g - 1.28 * w_eb * (float(np.std(g_adj, ddof=1) / math.sqrt(n_ev) * 100.0) if n_ev >= 2 else 5.0)
+    wf_pos, wf_tot = 0, 0
+    if n_ev:
+        ets = ep["ev_ts"].to_numpy("float64")
+        for lo, hi in ((90, 60), (60, 30), (30, -1)):
+            m = np.isfinite(ets) & (ets >= ref_now - lo * 86400.0) & (ets < ref_now - hi * 86400.0)
+            if int(m.sum()) >= 3:
+                wf_tot += 1
+                wf_pos += int(g_adj[m].mean() > 0)
+
+    hold_ok = med_hold is not None and med_hold >= cfg["min_hold"]
+    disc = 16 * np.clip((zs_pct - 55) / 43, 0, 1) + 6 * np.clip((rd_pct - 60) / 35, 0, 1) + (6 if hold_ok else 0) + 6 * np.clip(1 - max(0, live_pct - 10) / 30, 0, 1)
+    struct = 6 * np.clip((core_pct - 40) / 40, 0, 1) + 5 * np.clip(1 - max(0, fav_pct - 10) / 25, 0, 1) + 4 * np.clip(1 - max(0, hedge_pct - 5) / 20, 0, 1) + (4 if ex5 > 0 else 0) + (3 if not baghold else -6)
+    lg_p = float(np.clip((shrunk_g + 0.05) / 1.05, 0, 1) * 8)
+    comp = (min(2.0, lg_p) if shrunk_g <= 0 else lg_p) + 4 * np.clip(cap_edge / 4, 0, 1) + 4 * np.clip(roi / 8, 0, 1)
+    clob_p = 12.0 if (cn < 3 or d1m is None) else float(np.clip(18 * np.clip(1 - max(0, float(d1m)) / 3, 0, 1) - (5 if (mk or 0) >= 55 else 0) + np.clip(float(clv or 0) * 1.5, -3, 3), 0, 18))
+    score = round(float(np.clip(disc + struct + comp + clob_p + (10 * wf_pos / wf_tot if wf_tot else 4.0), 0, 100)), 1)
+
+    sniper_kill = cn >= 5 and ((d1m is not None and float(d1m) > cfg["max_drift"]) or ec == "LATENCY_SNIPER")
+    fails = [msg for bad, msg in (
+        (tot_p <= 0 or roi < cfg["min_roi"], f"ROI {roi:+.1f}%<{cfg['min_roi']}%"), (cap_edge < cfg["min_edge"], f"Edge {cap_edge:+.1f}%"),
+        (n_ev < cfg["min_ev"], f"Ev {n_ev}<{cfg['min_ev']}"), (med_ev < cfg["min_ev_usd"], f"EvSize ${med_ev:.0f}"),
+        (not hold_ok, "Hold N/A" if med_hold is None else f"Hold {med_hold:.1f}h"), (live_pct > cfg["max_live"], f"Live {live_pct:.0f}%"),
+        (zs_pct < cfg["min_zs"], f"ZS {zs_pct:.0f}%"), (rd_pct < cfg["min_rd"], f"RD {rd_pct:.0f}%"),
+        (core_pct < cfg["min_core"], f"Core {core_pct:.0f}%"), (fav_pct > cfg["max_fav"], f">=85c {fav_pct:.0f}%"),
+        (hedge_pct > cfg["max_hedge"], f"Hedge {hedge_pct:.0f}%"), (ex5 <= 0, f"exTop5 ${ex5:+,.0f}"),
+        (baghold, "OpenBaghold"), (sniper_kill, f"Sniper +1m {d1m}c"),
+    ) if bad]
+    verdict = "COPY_READY" if (not fails and tot_p > 0 and roi >= cfg["min_roi"] and shrunk_g > 0 and score >= cfg["min_score"] and (not cfg["strict"] or ev_z >= z_min)) else ("WATCHLIST" if (not sniper_kill and ec != "LATENCY_SNIPER" and tot_p > 0 and roi > 0 and len(fails) <= 1 and score >= 52 and shrunk_g > 0) else "REJECT")
+    return dict(copy_verdict=verdict, hygiene_ok=not fails, hygiene_fails=fails, copyability_score=score, shrunk_log_g_pct=round(shrunk_g, 3), shrunk_log_g_lcb_pct=round(shrunk_lcb, 3), zero_sell_pct=round(zs_pct, 1), clob_drift_1m_c=d1m, clob_clv_60s_c=clv, maker_ratio_pct=mk, execution_class=ec, wf_label=f"{wf_pos}/{wf_tot}", n_events=n_ev, med_event_usd=med_ev, med_hold_hours=med_hold, net_pnl_usd=round(tot_p, 2), roi_pct=round(roi, 2), cap_edge_pct=round(cap_edge, 2), event_z=round(ev_z, 2))
+
+# ---------------- STREAMING 3-TIER SCANNER ----------------
+def run_scan(cat: str, rng: str, order_by: str, top_n: int, merge_vol: bool, cfg: dict[str, Any], window_days: int, workers: int = 20, progress_cb: Callable[[float, str], None] | None = None) -> dict[str, Any]:
+    t0, now_ts, stats, lock = time.perf_counter(), time.time(), {"429": 0}, threading.Lock()
+    cut = (now_ts - window_days * 86400.0) if window_days > 0 else None
+    a_evt = math.sqrt(2 * math.log(max(top_n, 2)))
+    em = max(0.0, a_evt - (math.log(max(math.log(max(top_n, 2)), 1.01)) + math.log(4 * math.pi)) / (2 * a_evt))
+    z_min = max(1.65, round(0.75 * em, 2)) if cfg["strict"] else max(1.45, round(0.65 * em, 2))
+    get_s, close_all = _make_pool(max(16, workers))
 
     try:
-        pack = run_finder_v8(
-            cat_code=cat_code,
-            rng_code=rng_code,
-            order_by=order_by,
-            top_n=int(top_n),
-            include_vol_merge=merge_vol,
-            cfg=cfg,
-            workers=int(workers_in),
-            cache=cache_mgr,
-            progress_cb=_ui_progress,
-        )
-        pbar.empty()
-        if "error" in pack:
-            st.error(pack["error"])
-        else:
-            st.session_state["scan_pack_v8"] = pack
-            st.rerun()
-    except Exception as exc:
-        pbar.empty()
-        st.error(f"Lỗi thực thi: {exc}")
+        if progress_cb:
+            progress_cb(0.05, f"Step 1: Pulling Leaderboard ({cat} • {rng})...")
+        slices = [(p, o) for p in (["MONTH", "ALL"] if rng == "CROSS_MA" else [rng.upper()]) for o in (["PNL", "VOL"] if merge_vol else [order_by])]
+        per_n = min(1000, math.ceil(top_n * (1.5 if len(slices) == 1 else 0.85)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            raw_s = list(ex.map(lambda s: fetch_cursor(get_s, f"{BASE_V2}/leaderboard", {"category": cat, "time_period": s[0], "order_by": s[1], "limit": min(500, max(50, per_n))}, stats, lock, max_pages=math.ceil(per_n / 500), min_pnl_stop=cfg["min_pnl"] if s[1] == "PNL" else None), slices))
+            wmap: dict[str, dict[str, Any]] = {}
+            for rows, _, _ in raw_s:
+                for idx, r in enumerate(rows[:per_n], 1):
+                    w = next((v.lower() for k in ("user_id", "proxyWallet", "proxy_wallet", "user_address", "wallet", "address", "user") if EVM_RE.match(v := str(r.get(k) or "").strip())), "")
+                    if not w:
+                        continue
+                    pnl, vol = sf(r.get("pnl") or r.get("total_pnl")), sf(r.get("vol") or r.get("volume") or r.get("total_volume"))
+                    nm = clean_text(r.get("user_name") or r.get("userName") or r.get("name") or r.get("pseudonym") or "", 48) or f"{w[:6]}...{w[-4:]}"
+                    if w not in wmap or pnl > wmap[w]["pnl"]:
+                        wmap[w] = dict(rank=min(int(sf(r.get("rank"), idx)), wmap[w]["rank"]) if w in wmap else int(sf(r.get("rank"), idx)), user_name=nm, wallet=w, pnl=pnl, pv=round(pnl / vol * 100, 2) if vol > 0 else 0.0, profile_url=f"https://polymarket.com/profile/{w}")
+            if not wmap:
+                return {"error": "Leaderboard trả về rỗng."}
 
-pack = st.session_state["scan_pack_v8"]
-if pack:
-    cand_df: pd.DataFrame = pack["cand_df"]
-    skipped_df: pd.DataFrame = pack["skipped_df"]
-    m = pack["meta"]
+            all_lb = sorted(wmap.values(), key=lambda x: (x["rank"], -x["pnl"]))
+            skipped = [{**r, "gate": "Surface", "reason": f"PnL ${r['pnl']:,.0f} / P/V {r['pv']:.1f}%"} for r in all_lb if r["pnl"] < cfg["min_pnl"] or r["pv"] < cfg["min_pv"]]
+            s1_pass = [r for r in all_lb if r["pnl"] >= cfg["min_pnl"] and r["pv"] >= cfg["min_pv"]][:top_n]
+            cands, t3, q_zs, max_p = [], 0, max(35.0, cfg["min_zs"] - 20.0), max(2, math.ceil(cfg["max_mkts"] / 500))
 
-    pro_cnt = int((cand_df["_gates"] == 4).sum()) if not cand_df.empty else 0
-    near_cnt = int((cand_df["_gates"] == 3).sum()) if not cand_df.empty else 0
+            def _pull(w: str, st_n: str, mp: int, cur: str | None = None) -> tuple[list[dict[str, Any]], bool, str | None]:
+                p = {"user": w, "status": st_n, "limit": 500, **({"sort_by": "TIMESTAMP", "sort_direction": "DESC"} if st_n == "CLOSED" else {})}
+                rs, hm, nc = fetch_cursor(get_s, f"{BASE_V2}/positions", p, stats, lock, max_pages=mp, stop_ts=cut if st_n == "CLOSED" else None, start_cursor=cur)
+                return [{**x, "_q": st_n} for x in rs], hm, nc
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("🏆 Đạt Chuẩn 4/4", f"{pro_cnt} ví")
-    m2.metric("🟡 Sát Chuẩn 3/4", f"{near_cnt} ví")
-    m3.metric("📋 Đã quét / Z sàn", f"{m['total_lb']} ví", f"Z ≥ {m['z_min_dyn']:.2f} (E[max]={m['evt_max_z']:.2f})")
-    m4.metric("⚡ Thời gian", f"{m['elapsed']}s", m["scanned_at"])
+            def _audit(row: dict[str, Any]) -> tuple[str, dict[str, Any], bool]:
+                w = row["wallet"]
+                acts1, _, _ = fetch_cursor(get_s, f"{BASE_V2}/activity", {"user": w, "limit": 100}, stats, lock, max_pages=1)
+                ts_l = [t for a in acts1 if (t := to_epoch(a.get("timestamp") or a.get("created_at"))) is not None]
+                if not ts_l or (now_ts - max(ts_l)) / 86400.0 > cfg["max_idle"]:
+                    return "skip", {**row, "gate": "Tier 1", "reason": "Inactive"}, False
+                all_cids = {str(a.get("condition_id") or "") for a in acts1} - {""}
+                sell_cids = {str(a.get("condition_id") or "") for a in acts1 if str(a.get("side") or "").upper() == "SELL"}
+                if len(all_cids) >= 10 and len(all_cids - sell_cids) / len(all_cids) * 100 < q_zs:
+                    return "skip", {**row, "gate": "Tier 1", "reason": "Early seller"}, False
+                snap = {s: _pull(w, s, 1) for s in SETTLED_ST}
+                flat, any_m = [x for rs, _, _ in snap.values() for x in rs], any(hm for _, hm, _ in snap.values())
+                if not any_m and (len(flat) < cfg["min_ev"] or sum(sf(x.get("realized_pnl")) + sf(x.get("unrealized_pnl")) for x in flat) <= 0):
+                    return "skip", {**row, "gate": "Tier 2", "reason": "Small sample / Neg PnL"}, False
+                act_s = int(cut) if cut else None
+                more_s = [(_pull(w, s, max_p - 1, snap[s][2]) if (snap[s][1] and snap[s][2]) else ([], False, None)) for s in SETTLED_ST]
+                settled_p = [x for s, (mr, _, _) in zip(SETTLED_ST, more_s) for x in (snap[s][0] + mr)]
+                ev_est = len({str(p.get("event_id") or p.get("event_slug") or p.get("condition_id") or "") for p in settled_p} - {""})
+                if any(tr for _, tr, _ in more_s) or (len(settled_p) > cfg["max_mkts"] and ev_est > cfg["max_ev"]):
+                    return "skip", {**row, "gate": "Tier 3: Truncated", "reason": f">{cfg['max_mkts']} settled ({ev_est} ev)"}, True
+                open_p = _pull(w, "OPEN", 3)[0]
+                sells, sells_tr, _ = fetch_cursor(get_s, f"{BASE_V2}/activity", {"user": w, "type": "TRADE", "side": "SELL", "limit": 500, "start": act_s}, stats, lock, max_pages=6, stop_ts=cut, ts_keys=("timestamp",))
+                buys = fetch_cursor(get_s, f"{BASE_V2}/activity", {"user": w, "type": "TRADE", "side": "BUY", "limit": 500, "start": act_s}, stats, lock, max_pages=6, stop_ts=cut, ts_keys=("timestamp",))[0]
+                ledger = build_ledger(settled_p + open_p, sells + buys, sells_complete=not sells_tr, window_days=window_days, now_ts=now_ts)
+                ev = score_wallet(ledger, cfg, z_min, sells_complete=not sells_tr, now_ts=now_ts)
+                if ev["copy_verdict"] in ("COPY_READY", "WATCHLIST"):
+                    ev = score_wallet(ledger, cfg, z_min, clob_probe=probe_clob(get_s, buys, stats, lock, 12), sells_complete=not sells_tr, now_ts=now_ts)
+                if ev["copy_verdict"] in ("COPY_READY", "WATCHLIST"):
+                    return "cand", {**row, **ev}, True
+                return "skip", {**row, "gate": f"Tier 3 ({ev['copyability_score']:.0f}pt)", "reason": " • ".join(ev["hygiene_fails"][:4]) or "Below threshold"}, True
 
-    st.caption(
-        f"**Phễu Fail-Fast:** Tổng LB `{m['total_lb']}` ➔ "
-        f"Rớt Bề mặt `-{m['drop_s1']}` ➔ "
-        f"Tầng 1 (Ngủ đông/Bán sớm) `-{m['drop_t1']}` ➔ "
-        f"Tầng 2 (Ít kèo/Âm ROI) `-{m['drop_t2']}` ➔ "
-        f"Kiểm toán sâu Tầng 3 `{m['t3_audited']}` ví ➔ "
-        f"**🏆 Đạt 4/4: `{pro_cnt}`** *(Sát chuẩn 3/4: {near_cnt})*"
-    )
+            futs = [ex.submit(_audit, r) for r in s1_pass]
+            for done, fut in enumerate(as_completed(futs), 1):
+                kind, payload, did_t3 = fut.result()
+                t3 += int(did_t3)
+                (cands if kind == "cand" else skipped).append(payload)
+                if progress_cb and (done % 3 == 0 or done == len(futs)):
+                    progress_cb(0.10 + 0.88 * done / max(len(futs), 1), f"Audited {done}/{len(futs)} • Found {len(cands)} • 429s: {stats['429']}")
+    finally:
+        close_all()
 
-    st.subheader(f"🏆 Ứng Viên Copy-Trade ({len(cand_df)} ví đạt 3/4 – 4/4 • Xếp theo Deflated Z)")
-    if cand_df.empty:
-        st.info("Không có ví nào đạt chuẩn 3/4 – 4/4 trong tập quét này.")
+    cands.sort(key=lambda r: (2 if r["copy_verdict"] == "COPY_READY" else 1, r["copyability_score"], r["shrunk_log_g_lcb_pct"]), reverse=True)
+    return dict(candidates=cands, skipped_df=pd.DataFrame(skipped), meta=dict(cat=cat, rng=rng, window_days=window_days, total_lb=len(all_lb), t3=t3, rate_429=stats["429"], elapsed=round(time.perf_counter() - t0, 1), scanned_at=datetime.now(VN_TZ).strftime("%H:%M:%S %d/%m")))
+
+# ---------------- STREAMLIT UI ----------------
+def _metric(col: Any, lbl: str, val: Any, delta: Any = None, dc: str = "normal") -> None:
+    col.metric(lbl, val, delta=delta, delta_color=dc, **({"border": True} if _HAS_BORDER else {}))
+
+def main() -> None:
+    st.set_page_config(page_title=f"Polymarket Wallet Finder v{VERSION}", page_icon="⚡", layout="wide")
+    st.session_state.setdefault("bt_url", os.getenv("BACKTEST_APP_URL", ""))
+    with st.sidebar:
+        st.header(f"⚡ Finder v{VERSION}")
+        cfg = dict(PRESETS[st.radio("Bộ lọc:", list(PRESETS.keys()), index=0)])
+        win = st.selectbox("Cửa sổ", [90, 180, 365, 0], format_func=lambda d: "Toàn bộ" if d == 0 else f"{d} ngày gần nhất", index=0)
+        workers = st.slider("Luồng quét song song", 8, 36, 20, 4)
+        st.session_state["bt_url"] = st.text_input("🔗 URL App Backtest", value=st.session_state["bt_url"], placeholder="https://polymarket-backtest.streamlit.app").strip()
+        st.caption(f"ZS ≥ `{cfg['min_zs']}%` • Hold ≥ `{cfg['min_hold']}h` • ROI ≥ `{cfg['min_roi']}%` • CLOB +1m ≤ `{cfg['max_drift']}¢`")
+
+    st.title(f"⚡ Polymarket Pro Wallet Finder v{VERSION}")
+    c1, c2, c3, c4, c5, c6 = st.columns([2.0, 1.3, 0.8, 0.9, 1.0, 1.3], vertical_alignment="bottom")
+    cat, rng, order = CATEGORIES[c1.selectbox("Category", list(CATEGORIES.keys()))], RANGES[c2.selectbox("Range", list(RANGES.keys()))], c3.selectbox("Sort", ["PNL", "VOL"])
+    top_n, merge_v = int(c4.number_input("Top N", 20, 1000, 200, 20)), c5.checkbox("Gộp VOL")
+    if c6.button("🚀 QUÉT NHANH", type="primary", use_container_width=True):
+        with st.status("Đang quét Finder v10...", expanded=True) as box:
+            bar = st.progress(0.02, text="Khởi động...")
+            pack = run_scan(cat, rng, order, top_n, merge_v, cfg, int(win), workers, lambda p, m: bar.progress(min(0.99, p), text=m))
+            if "error" in pack:
+                box.update(label=f"❌ {pack['error']}", state="error")
+            else:
+                bar.progress(1.0, text="Hoàn tất!")
+                box.update(label=f"✅ Quét xong {pack['meta']['total_lb']} ví trong {pack['meta']['elapsed']}s", state="complete", expanded=False)
+                st.session_state["scan_pack"] = pack
+
+    pack = st.session_state.get("scan_pack")
+    if not pack:
+        return
+    cands, sk_df, m, bt_url = pack["candidates"], pack["skipped_df"], pack["meta"], st.session_state["bt_url"]
+    drifts = [c["clob_drift_1m_c"] for c in cands if c.get("clob_drift_1m_c") is not None]
+    avg_d = sum(drifts) / len(drifts) if drifts else None
+    k1, k2, k3, k4 = st.columns(4)
+    _metric(k1, "🟢 Copy-Ready", f"{sum(c['copy_verdict']=='COPY_READY' for c in cands)} ví", f"Tổng đạt: {len(cands)}", "off")
+    _metric(k2, "🟡 Watchlist", f"{sum(c['copy_verdict']=='WATCHLIST' for c in cands)} ví", f"LB {m['total_lb']} • T3 {m['t3']}", "off")
+    _metric(k3, "📡 CLOB +1m TB", f"{avg_d:+.2f}¢" if avg_d is not None else "—", f"Cửa sổ {m['window_days'] or 'All'}d", "inverse" if avg_d is not None else "off")
+    _metric(k4, "⚡ Thời gian", f"{m['elapsed']}s", f"{m['scanned_at']} • 429s: {m['rate_429']}", "off")
+
+    if not cands:
+        st.info("Không có ví nào đạt chuẩn Copy-Ready / Watchlist trong tập quét này.")
     else:
-        st.caption(
-            "Copy địa chỉ `0x...` dán sang **Polymarket Backtest Extractor** để kiểm định độc lập 4 trục "
-            "(IS/OOS 70/30, LOGO, Ma sát phí Taker, Bootstrap) trước khi cấp vốn."
-        )
-        disp_cols = [
-            "rank", "verdict", "maturity", "user_name", "wallet",
-            "med_pos", "n_settled", "hold_redeem", "pnl_disp", "edge_z", "profile_url",
-        ]
-        st.dataframe(
-            cand_df[disp_cols],
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "rank": st.column_config.NumberColumn("Hạng", format="#%d", width="small"),
-                "verdict": st.column_config.TextColumn("Kết luận", width="small"),
-                "maturity": st.column_config.TextColumn("Độ dày", width="small"),
-                "user_name": st.column_config.TextColumn("Tên ví", width="medium"),
-                "wallet": st.column_config.TextColumn("Địa chỉ 0x", width="medium"),
-                "med_pos": st.column_config.NumberColumn("Size 30d", format="$%,.0f", width="small"),
-                "n_settled": st.column_config.NumberColumn("Kèo đóng", format="%d", width="small"),
-                "hold_redeem": st.column_config.TextColumn("Hold • ZS • REDEEM", width="medium"),
-                "pnl_disp": st.column_config.TextColumn("Net PnL (ROI)", width="small"),
-                "edge_z": st.column_config.TextColumn("Edge | Z (ΔDeflated)", width="medium"),
-                "profile_url": st.column_config.LinkColumn("Profile", display_text="Mở ↗", width="small"),
-            },
-        )
+        if bt_url and len(cands) >= 2:
+            st.markdown(f"🔗 **[So sánh chéo Top {min(len(cands), 8)} ví trên App Backtest ↗]({bt_url.rstrip('/')}/?{urlencode({'wallets': ','.join(c['wallet'] for c in cands[:8]), 'autorun': '1'})})**")
+        @_FRAGMENT
+        def _table() -> None:
+            em = {"SLOW_ALPHA": "🟢 Slow Alpha", "MODERATE_LAG": "🟡 Mod. Lag", "PASSIVE_MAKER": "🟠 Maker", "LATENCY_SNIPER": "🔴 Sniper"}
+            bt_link = lambda w, n="": f"{bt_url.rstrip('/')}/?{urlencode({'wallet': w, 'autorun': '1', **({'name': n} if n else {})})}" if bt_url else ""
+            df = pd.DataFrame([dict(rank=c["rank"], status="🟢 Copy-Ready" if c["copy_verdict"] == "COPY_READY" else "🟡 Watchlist", user_name=c["user_name"], score=c["copyability_score"], logg=c["shrunk_log_g_pct"], zs=c["zero_sell_pct"], d1m=c["clob_drift_1m_c"], clv=c["clob_clv_60s_c"], mk=c["maker_ratio_pct"], cls=em.get(c["execution_class"], "⚪ N/A"), wf=c["wf_label"], ev=c["n_events"], sz=c["med_event_usd"], hold=c["med_hold_hours"], roi=c["roi_pct"], ez=c["event_z"], wallet=c["wallet"], audit=bt_link(c["wallet"], c["user_name"]), profile=c["profile_url"]) for c in cands])
+            cols = ["rank", "status", "user_name", "score", "logg", "zs", "d1m", "clv", "mk", "cls", "wf", "ev", "sz", "hold", "roi", "ez", "wallet"] + (["audit"] if bt_url else []) + ["profile"]
+            cc = dict(rank=st.column_config.NumberColumn("Hạng", format="#%d"), status=st.column_config.TextColumn("Trạng thái"), user_name=st.column_config.TextColumn("Tên ví"), score=st.column_config.ProgressColumn("Điểm Copy", min_value=0, max_value=100, format="%.1f"), logg=st.column_config.NumberColumn("LogG (+60s)", format="%+.3f%%"), zs=st.column_config.NumberColumn("Zero-Sell", format="%.0f%%"), d1m=st.column_config.NumberColumn("CLOB +1m", format="%+.2f¢"), clv=st.column_config.NumberColumn("CLV 60s", format="%+.2f¢"), mk=st.column_config.NumberColumn("Maker %", format="%.0f%%"), cls=st.column_config.TextColumn("Loại Lệnh"), wf=st.column_config.TextColumn("WF 30d"), ev=st.column_config.NumberColumn("Events", format="%d"), sz=st.column_config.NumberColumn("Size/Ev", format="$%,.0f"), hold=st.column_config.NumberColumn("Hold", format="%.1fh"), roi=st.column_config.NumberColumn("ROI", format="%+.1f%%"), ez=st.column_config.NumberColumn("EventZ", format="%.2f"), wallet=st.column_config.TextColumn("0x"), audit=st.column_config.LinkColumn("Backtest", display_text="Audit ↗"), profile=st.column_config.LinkColumn("Profile", display_text="Mở ↗"))
+            ev = st.dataframe(df[cols], use_container_width=True, hide_index=True, column_config=cc, on_select="rerun", selection_mode="single-row", key="cand_tbl")
+            if sel := getattr(getattr(ev, "selection", None), "rows", []):
+                r = df.iloc[sel[0]]
+                a1, a2, a3 = st.columns([2.2, 1.3, 1.0])
+                a1.info(f"Đang chọn: **{r['user_name']}** (`{r['wallet']}`)")
+                if bt_url:
+                    a2.link_button("🧬 Kiểm Toán 5 Trục ↗", bt_link(str(r["wallet"]), str(r["user_name"])), type="primary", use_container_width=True)
+                a3.link_button("Profile ↗", str(r["profile"]), use_container_width=True)
+        _table()
 
-        if near_cnt > 0:
-            near_df = cand_df[cand_df["_gates"] == 3][["user_name", "maturity", "wallet", "flags"]]
-            with st.expander(f"🔍 Xem lưới bị thiếu của {near_cnt} ví Sát Chuẩn (3/4)", expanded=False):
-                st.dataframe(near_df, use_container_width=True, hide_index=True)
+    t1, t2 = st.tabs(["📥 Xuất JSON & 0x", f"⚪ Ví bị loại ({len(sk_df)})"])
+    with t1:
+        js, wl = json.dumps({"schema_version": "2.0", "meta": m, "candidates": cands}, ensure_ascii=False, separators=(",", ":")), "\n".join(c["wallet"] for c in cands)
+        d1, d2 = st.columns(2)
+        d1.download_button("📥 Tải finder_v10.json", js.encode(), "finder_v10.json", "application/json", use_container_width=True)
+        d2.download_button("📋 Tải danh sách 0x", (wl + "\n").encode(), "wallets.txt", "text/plain", use_container_width=True, disabled=not cands)
+        st.code(wl or "(trống)", language="text")
+    with t2:
+        if not sk_df.empty:
+            st.dataframe(sk_df[["rank", "gate", "user_name", "wallet", "reason"]], use_container_width=True, hide_index=True)
 
-    if not skipped_df.empty:
-        with st.expander(f"⚪ Chi tiết toàn bộ {len(skipped_df)} ví bị loại", expanded=False):
-            st.dataframe(
-                skipped_df[["rank", "gate", "user_name", "wallet", "reason"]],
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "rank": st.column_config.NumberColumn("Hạng", format="#%d", width="small"),
-                    "gate": st.column_config.TextColumn("Cửa chặn", width="medium"),
-                    "user_name": st.column_config.TextColumn("Tên ví", width="medium"),
-                    "wallet": st.column_config.TextColumn("Địa chỉ 0x", width="medium"),
-                    "reason": st.column_config.TextColumn("Lý do rớt", width="large"),
-                },
-            )
+if __name__ == "__main__":
+    main()
