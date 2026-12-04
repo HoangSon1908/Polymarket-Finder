@@ -1,10 +1,12 @@
-"""Polymarket Pro Wallet Finder v9.2 — Streaming OOP (Low-RAM for Streamlit Cloud).
+"""Polymarket Pro Wallet Finder v9.1 — Clean OOP Architecture.
 
-Khắc phục triệt để crash RAM trên Streamlit Cloud (giới hạn ~1 GB):
-- Xử lý Streaming từng ví (Tầng 1 -> Tầng 2 -> Tầng 3 -> CLOB Probe -> Giải phóng RAM ngay).
-- SQLite Cache chỉ lưu kết quả tóm tắt đã chấm (<2 KB/ví) thay vì ôm hàng chục MB JSON thô.
-- Tương thích ngược Streamlit & Pandas (bỏ vertical_alignment, st.status, format="mixed").
-- Kiến trúc OOP độc lập hoàn toàn (không nối sang tool khác).
+Thiết kế hướng đối tượng (Single Responsibility — Finder độc lập, không nối sang tool khác):
+1. DiskCache            : Cache SQLite nén zlib (TTL 12h).
+2. PolymarketV2Client   : HTTP Keep-Alive đa luồng, Data API v2 Cursor-only & CLOB History.
+3. LedgerBuilder        : Dựng sổ cái chuẩn v2 (đủ 4 trạng thái +MERGEABLE, dedup thuần token_id).
+4. ClobTransferAnalyzer : Đo độ trễ +1m, CLV 60s, Maker % để cảnh báo Latency Sniper.
+5. WalletEvaluator      : Chấm 4 Lưới độc lập (Event-level Z động) + Fee-Adjusted LogG + WF 30d.
+6. WalletFinderEngine   : Điều phối Phễu 3 Tầng Fail-Fast + CLOB Probe.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import requests
 from requests.adapters import HTTPAdapter
 import streamlit as st
 
-VERSION = "9.2"
+VERSION = "9.1"
 st.set_page_config(
     page_title=f"Polymarket Pro Wallet Finder v{VERSION}",
     page_icon="⚡",
@@ -34,11 +36,11 @@ st.set_page_config(
 )
 
 # ======================== FIXED STRATEGY CONSTANTS ========================
-BASE_V2_URL = "[https://data-api.polymarket.com/v2](https://data-api.polymarket.com/v2)"
+BASE_V2_URL = "https://data-api.polymarket.com/v2"
 LEADERBOARD_URL = f"{BASE_V2_URL}/leaderboard"
 POSITIONS_URL = f"{BASE_V2_URL}/positions"
 ACTIVITY_URL = f"{BASE_V2_URL}/activity"
-CLOB_HIST_URL = "[https://clob.polymarket.com/prices-history](https://clob.polymarket.com/prices-history)"
+CLOB_HIST_URL = "https://clob.polymarket.com/prices-history"
 
 SETTLED_STATUSES = ("CLOSED", "REDEEMABLE", "REDEEMABLE_LOST", "MERGEABLE")
 STATUS_PRIORITY = {"CLOSED": 5, "REDEEMABLE_LOST": 4, "REDEEMABLE": 3, "MERGEABLE": 2, "OPEN": 1}
@@ -47,9 +49,9 @@ CURSOR_ANCHORS = (
     "sort_by", "sort_direction", "type", "side", "start",
 )
 
-CACHE_DB_PATH = "wallet_finder_v92_cache.sqlite"
+CACHE_DB_PATH = "wallet_finder_v9_cache.sqlite"
 CACHE_TTL_SEC = 12 * 3600
-DEFAULT_WORKERS = 16
+DEFAULT_WORKERS = 24
 VN_TZ = timezone(timedelta(hours=7))
 EVM_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+|```|</?[a-zA-Z_][a-zA-Z0-9_-]*[^>]*>")
@@ -114,7 +116,7 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
         "max_hedged_pct": 10.0,
         "require_ex_top5": True,
         "require_open_net_positive": True,
-        "max_act_pages": 5,
+        "max_act_pages": 6,
         "max_clob_drift_c": 2.5,
         "min_clob_kill_samples": 5,
     },
@@ -141,7 +143,7 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
         "max_hedged_pct": 12.0,
         "require_ex_top5": True,
         "require_open_net_positive": True,
-        "max_act_pages": 5,
+        "max_act_pages": 6,
         "max_clob_drift_c": 3.0,
         "min_clob_kill_samples": 5,
     },
@@ -185,16 +187,16 @@ def to_epoch_series(series: pd.Series) -> pd.Series:
     out = pd.Series(np.where(num > 1e11, num / 1000.0, num), index=series.index, dtype="float64")
     need = out.isna() & series.notna() & (series.astype(str).str.strip() != "")
     if need.any():
-        dt = pd.to_datetime(series[need], utc=True, errors="coerce")
+        dt = pd.to_datetime(series[need], format="mixed", utc=True, errors="coerce")
         ok = dt.notna()
         if ok.any():
             out.loc[dt[ok].index] = (dt[ok] - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds().to_numpy("float64")
     return out
 
 
-# ======================== 1. SQLITE COMPACT CACHE ========================
+# ======================== 1. SQLITE DISK CACHE ========================
 class DiskCache:
-    """Cache SQLite nén zlib (TTL 12h), chỉ lưu kết quả tóm tắt nhẹ (<2 KB/ví)."""
+    """Quản lý bộ nhớ đệm SQLite nén zlib (TTL 12h) trên main thread."""
 
     def __init__(self, db_path: str = CACHE_DB_PATH, ttl_sec: int = CACHE_TTL_SEC) -> None:
         self.db_path = db_path
@@ -263,7 +265,7 @@ class DiskCache:
 class PolymarketV2Client:
     """Client đa luồng chuẩn Polymarket Data API v2 (100% Cursor-only) & CLOB History."""
 
-    def __init__(self, pool_size: int = 20) -> None:
+    def __init__(self, pool_size: int = 32) -> None:
         self.pool_size = pool_size
         self._tls = threading.local()
         self._lock = threading.Lock()
@@ -428,7 +430,7 @@ class PolymarketV2Client:
                             "pnl_usdc": round(pnl, 2),
                             "ui_vol_usdc": round(vol, 2),
                             "pnl_to_ui_vol_pct": pv,
-                            "profile_url": f"https://polymarket.com/profile/{w}",
+                            "profile_url": f"[https://polymarket.com/profile/](https://polymarket.com/profile/){w}",
                         }
                     else:
                         wmap[w]["rank"] = min(rank, wmap[w]["rank"])
@@ -489,6 +491,7 @@ class LedgerBuilder:
         ):
             df[dst] = cls._col(df, ks, "").astype(str).str.strip()
 
+        # Dedup thuần theo token_id (ưu tiên trạng thái đóng cao nhất)
         df["_prio"] = df["status"].map(STATUS_PRIORITY).fillna(0).astype(int)
         df["_dedup_key"] = np.where(
             df["token_id"] != "",
@@ -678,14 +681,16 @@ class ClobTransferAnalyzer:
         if not picked:
             return cls.analyze([])
 
-        samples = []
-        for ts, tk, ep in picked:
+        def _one(b: tuple[int, str, float]) -> dict[str, Any]:
+            ts, tk, ep = b
             pay = client.fetch_json(CLOB_HIST_URL, {"market": tk, "startTs": ts - 300, "endTs": ts + 7200, "fidelity": 1}, attempts=2)
-            samples.append({"entry_ts": ts, "entry_price": ep, "history": (pay.get("history") if isinstance(pay, dict) else []) or []})
-        return cls.analyze(samples)
+            return {"entry_ts": ts, "entry_price": ep, "history": (pay.get("history") if isinstance(pay, dict) else []) or []}
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            return cls.analyze(list(ex.map(_one, picked)))
 
 
-# ======================== 5. WALLET EVALUATOR ========================
+# ======================== 5. WALLET EVALUATOR (4 PILLARS + FEE LOG-G) ========================
 class WalletEvaluator:
     """Chấm điểm 4 Lưới độc lập chống Overfit + Event-level Z động + Fee-Adjusted LogG."""
 
@@ -724,6 +729,7 @@ class WalletEvaluator:
         pnl = sub["total_pnl"].to_numpy("float64")
         p = sub["avg_price"].clip(0.02, 0.98).to_numpy("float64")
 
+        # Giá hiệu dụng cho người copy = p + delay + phí Taker r * p_d * (1 - p_d)
         p_d = np.minimum(0.99, p + max(0.0, delay_c) / 100.0)
         p_eff = np.minimum(0.995, p_d + fee_rate * p_d * (1.0 - p_d))
         pnl_adj = np.maximum(0.0, c + pnl) * (p / p_eff) - c
@@ -779,11 +785,12 @@ class WalletEvaluator:
         settled = pos_df[pos_df["status"] != "OPEN"].copy() if not pos_df.empty else pd.DataFrame()
         open_df = pos_df[pos_df["status"] == "OPEN"].copy() if not pos_df.empty else pd.DataFrame()
         if settled.empty:
-            return {"gates": 0, "sniper_kill": False, "verdict": "❌ KHÔNG CÓ KÈO ĐÓNG", "maturity": "🌱 Rising (?T)", "flags": "Chưa có vị thế đã đóng", "z_score": 0.0, "deflated_z": -evt_max_z}
+            return {"gates": 0, "verdict": "❌ KHÔNG CÓ KÈO ĐÓNG", "maturity": "🌱 Rising (?T)", "flags": "Chưa có vị thế đã đóng", "z_score": 0.0, "deflated_z": -evt_max_z}
 
         ref_now = time.time() if now_ts is None else now_ts
         min_size_req = float(cfg["min_med_pos_weather"] if cat_code == "WEATHER" else cfg["min_med_pos_other"])
 
+        # Lưới 1: Size 30d + Hold + Live Cap%
         recent_30d = settled[settled["last_ts"].notna() & (settled["last_ts"] >= ref_now - 30 * 86400.0)]
         med_pos, size_scope = (float(recent_30d["true_cost"].median()), "30d") if len(recent_30d) >= 10 else (float(settled["true_cost"].median()), "all")
 
@@ -804,6 +811,7 @@ class WalletEvaluator:
         if live_cap_pct > cfg["max_live_cap_pct"]:
             f1.append(f"Live {live_cap_pct:.0f}%>{cfg['max_live_cap_pct']:.0f}%")
 
+        # Lưới 2: Zero-Sell% VÀ REDEEM PnL%
         zero_sell_pct = float((matched["sell_cnt"] == 0).mean() * 100.0) if n_matched > 0 else 0.0
         matched_pos_pnl = float(matched.loc[matched["total_pnl"] > 0, "total_pnl"].sum())
         hold_pos_pnl = float(matched.loc[matched["is_hold_expiry"] & (matched["total_pnl"] > 0), "total_pnl"].sum())
@@ -815,6 +823,7 @@ class WalletEvaluator:
         if redeem_pnl_pct < cfg["min_hold_redeem"]:
             f2.append(f"REDEEM {redeem_pnl_pct:.0f}%<{cfg['min_hold_redeem']:.0f}%")
 
+        # Lưới 3: ROI, Capital Edge & Event-Level Z động
         tot_cost = float(settled["true_cost"].sum())
         tot_pnl = float(settled["total_pnl"].sum())
         roi_pct = (tot_pnl / tot_cost * 100.0) if tot_cost > 0 else 0.0
@@ -837,6 +846,7 @@ class WalletEvaluator:
         if z_score < z_min_dyn:
             f3.append(f"EvZ {z_score:.2f}<{z_min_dyn:.2f}")
 
+        # Lưới 4: Cấu trúc giá, Hedge, exTop5, OPEN Baghold
         core_pct = float(settled.loc[(settled["avg_price"] >= 0.20) & (settled["avg_price"] <= 0.80), "true_cost"].sum()) / max(tot_cost, 1.0) * 100.0
         high_fav_pct = float(settled.loc[settled["avg_price"] >= 0.85, "true_cost"].sum()) / max(tot_cost, 1.0) * 100.0
         hedged_pct = float(settled.loc[settled["is_hedged"], "true_cost"].sum()) / max(tot_cost, 1.0) * 100.0
@@ -858,6 +868,7 @@ class WalletEvaluator:
         if open_baghold:
             f4.append(f"Gồng lỗ OPEN ${open_pnl:+,.0f}")
 
+        # Độ dày lịch sử
         ts_valid = settled["last_ts"].dropna()
         if len(ts_valid) >= 10:
             months = pd.to_datetime(ts_valid, unit="s", utc=True).dt.strftime("%Y-%m")
@@ -883,6 +894,7 @@ class WalletEvaluator:
             "verdict": verdict,
             "maturity": maturity,
             "med_pos": round(med_pos, 1),
+            "n_settled": len(settled),
             "n_events": lg["n_events"],
             "hold_redeem": f"{hold_str} • ZS {zero_sell_pct:.0f}% • RD {redeem_pnl_pct:.0f}%",
             "pnl_disp": f"${tot_pnl:+,.0f} ({roi_pct:+.1f}%)",
@@ -900,138 +912,62 @@ class WalletEvaluator:
         }
 
 
-# ======================== 6. STREAMING 3-TIER ENGINE (LOW RAM) ========================
+# ======================== 6. 3-TIER FAIL-FAST ENGINE ========================
 class WalletFinderEngine:
-    """Điều phối Phễu 3 Tầng theo chế độ Streaming từng ví — giải phóng RAM ngay sau mỗi ví."""
+    """Điều phối toàn bộ Phễu 3 Tầng Fail-Fast + CLOB Probe."""
 
     def __init__(self, cache: DiskCache, workers: int = DEFAULT_WORKERS) -> None:
         self.cache = cache
         self.workers = workers
-        self.client = PolymarketV2Client(pool_size=max(16, workers))
+        self.client = PolymarketV2Client(pool_size=max(24, workers))
 
-    def _audit_single_wallet(
-        self,
-        row: dict[str, Any],
-        cat_code: str,
-        cfg: dict[str, Any],
-        window_days: int,
-        stop_ts: float | None,
-        now_ts: float,
-        z_min_dyn: float,
-        evt_max_z: float,
-    ) -> tuple[str, dict[str, Any], str]:
-        """Xử lý trọn vẹn 1 ví (T1 -> T2 -> T3 -> CLOB) rồi giải phóng ngay dữ liệu thô."""
-        w = row["wallet"]
-        quick_zs_floor = max(35.0, float(cfg["min_zero_sell_pct"]) - 20.0)
+    def _pull_tier1(self, wallet: str) -> tuple[str, list[dict[str, Any]]]:
+        acts, _, _ = self.client.fetch_cursor(ACTIVITY_URL, {"user": wallet, "limit": 100}, max_pages=1)
+        return wallet, acts
 
-        # ---- TẦNG 1: ĐỘ TƯƠI & BÁN NON ----
-        acts1, _, _ = self.client.fetch_cursor(ACTIVITY_URL, {"user": w, "limit": 100}, max_pages=1)
-        valid_ts = [t for a in acts1 if (t := to_epoch(a.get("timestamp") or a.get("created_at"))) is not None]
-        if not valid_ts:
-            return "skip", {**row, "gate": "Tầng 1: Ngừng hoạt động", "reason": "Không có Activity gần đây"}, "t1"
-        days_idle = max(0.0, (now_ts - max(valid_ts)) / 86400.0)
-        if days_idle > cfg["max_inactive_days"]:
-            return "skip", {**row, "gate": "Tầng 1: Độ tươi", "reason": f"Ngừng đánh {days_idle:.1f}d > {cfg['max_inactive_days']:.0f}d"}, "t1"
-
-        cid_sells: dict[str, int] = {}
-        for a in acts1:
-            cid = str(a.get("condition_id") or "").strip()
-            if cid:
-                cid_sells.setdefault(cid, 0)
-                if str(a.get("type") or "TRADE").upper() == "TRADE" and str(a.get("side") or "").upper() == "SELL":
-                    cid_sells[cid] += 1
-        if len(cid_sells) >= 10:
-            q_zs = sum(1 for v in cid_sells.values() if v == 0) / len(cid_sells) * 100.0
-            if q_zs < quick_zs_floor:
-                return "skip", {**row, "gate": "Tầng 1: Bán sớm", "reason": f"Quick Zero-Sell {q_zs:.0f}% < {quick_zs_floor:.0f}%"}, "t1"
-        del acts1, cid_sells
-
-        # ---- TẦNG 2: SNAPSHOT 4 TRẠNG THÁI ----
-        snap: dict[str, tuple[list[dict[str, Any]], bool, str | None]] = {}
+    def _pull_tier2(self, wallet: str, stop_ts: float | None) -> tuple[str, dict[str, Any]]:
+        snap: dict[str, Any] = {}
         for st_name in SETTLED_STATUSES:
-            snap[st_name] = self.client.fetch_positions(w, st_name, max_pages=1, stop_ts=stop_ts)
+            rows, more, nxt = self.client.fetch_positions(wallet, st_name, max_pages=1, stop_ts=stop_ts)
+            snap[st_name] = {"rows": rows, "has_more": more, "next_cursor": nxt}
+        return wallet, snap
 
-        all_s2 = [x for rs, _, _ in snap.values() for x in rs]
-        any_more = any(hm for _, hm, _ in snap.values())
-        if not any_more and len(all_s2) < cfg["min_markets"]:
-            return "skip", {**row, "gate": "Tầng 2: Cỡ mẫu", "reason": f"Chỉ có {len(all_s2)} < {cfg['min_markets']} kèo đóng"}, "t2"
-        if not any_more and sum(sf(p.get("realized_pnl")) + sf(p.get("unrealized_pnl")) for p in all_s2) <= 0:
-            return "skip", {**row, "gate": "Tầng 2: Âm ROI", "reason": "Net PnL sổ cái ≤ 0"}, "t2"
-        del all_s2
-
-        # ---- TẦNG 3: DEEP AUDIT NỐI TIẾP START_CURSOR ----
-        max_markets = int(cfg["max_markets"])
+    def _pull_tier3(
+        self,
+        wallet: str,
+        snap: dict[str, Any],
+        max_act_pages: int,
+        max_markets: int,
+        stop_ts: float | None,
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool, bool]:
         max_extra = max(1, math.ceil(max_markets / 500) - 1)
         settled_pos: list[dict[str, Any]] = []
         pos_truncated = False
 
         for st_name in SETTLED_STATUSES:
-            base_rows, more, nxt = snap[st_name]
-            settled_pos.extend(base_rows)
-            if more and nxt:
+            st_snap = snap.get(st_name, {})
+            base_rows = list(st_snap.get("rows", []))
+            if st_snap.get("has_more") and st_snap.get("next_cursor"):
                 more_rows, still_more, _ = self.client.fetch_positions(
-                    w, st_name, max_pages=max_extra, stop_ts=stop_ts, start_cursor=nxt
+                    wallet, st_name, max_pages=max_extra, stop_ts=stop_ts, start_cursor=st_snap["next_cursor"]
                 )
-                settled_pos.extend(more_rows)
+                settled_pos.extend(base_rows + more_rows)
                 if still_more:
                     pos_truncated = True
-        del snap
+            else:
+                settled_pos.extend(base_rows)
 
-        if pos_truncated or len(settled_pos) > max_markets:
-            return "skip", {**row, "gate": "Tầng 3: Chặn Bot / Cắt cụt", "reason": f"Vượt trần > {max_markets:,} kèo đóng"}, "t3"
-
-        open_pos, _, _ = self.client.fetch_positions(w, "OPEN", max_pages=3)
+        open_pos, _, _ = self.client.fetch_positions(wallet, "OPEN", max_pages=3)
         act_start = int(stop_ts) if stop_ts else None
-        max_act_pages = int(cfg["max_act_pages"])
         sells, sells_tr, _ = self.client.fetch_cursor(
-            ACTIVITY_URL, {"user": w, "type": "TRADE", "side": "SELL", "limit": 500, "start": act_start},
+            ACTIVITY_URL, {"user": wallet, "type": "TRADE", "side": "SELL", "limit": 500, "start": act_start},
             max_pages=max_act_pages, stop_ts=stop_ts, ts_keys=("timestamp", "created_at"),
         )
         buys, _, _ = self.client.fetch_cursor(
-            ACTIVITY_URL, {"user": w, "type": "TRADE", "side": "BUY", "limit": 500, "start": act_start},
+            ACTIVITY_URL, {"user": wallet, "type": "TRADE", "side": "BUY", "limit": 500, "start": act_start},
             max_pages=max_act_pages, stop_ts=stop_ts, ts_keys=("timestamp", "created_at"),
         )
-
-        ledger = LedgerBuilder.build(
-            settled_pos + open_pos, sells + buys, sells_complete=(not sells_tr), window_days=window_days, now_ts=now_ts
-        )
-        del settled_pos, open_pos, sells
-
-        ev = WalletEvaluator.evaluate(ledger, cfg, cat_code, z_min_dyn, evt_max_z, clob_probe=None, now_ts=now_ts)
-        if ev["gates"] < 3:
-            return "skip", {**row, "gate": f"Tầng 3 ({ev['gates']}/4)", "reason": ev["flags"]}, "t3"
-
-        # ---- BƯỚC 3B: CLOB PROBE CHỈ CHO VÍ ĐẠT 3/4 - 4/4 ----
-        clob_pr = ClobTransferAnalyzer.probe(self.client, buys, max_samples=12)
-        del buys
-        ev = WalletEvaluator.evaluate(ledger, cfg, cat_code, z_min_dyn, evt_max_z, clob_probe=clob_pr, now_ts=now_ts)
-        del ledger
-
-        cand = {
-            "rank": row["rank"],
-            "verdict": ev["verdict"],
-            "maturity": ev["maturity"],
-            "user_name": row["user_name"],
-            "wallet": w,
-            "med_pos": ev["med_pos"],
-            "n_events": ev["n_events"],
-            "hold_redeem": ev["hold_redeem"],
-            "pnl_disp": ev["pnl_disp"],
-            "edge_z": ev["edge_z"],
-            "shrunk_log_g_pct": ev["shrunk_log_g_pct"],
-            "wf_label": ev["wf_label"],
-            "clob_drift_1m_c": ev["clob_drift_1m_c"],
-            "clob_clv_60s_c": ev["clob_clv_60s_c"],
-            "maker_ratio_pct": ev["maker_ratio_pct"],
-            "execution_class": ev["execution_class"],
-            "profile_url": row["profile_url"],
-            "flags": ev["flags"],
-            "_gates": ev["gates"],
-            "_sniper": ev["sniper_kill"],
-            "_deflated_z": ev["deflated_z"],
-            "_log_g_lcb": ev["shrunk_log_g_lcb_pct"],
-        }
-        return "cand", cand, "clob"
+        return wallet, settled_pos + open_pos, sells + buys, pos_truncated, (not sells_tr)
 
     def run(
         self,
@@ -1040,15 +976,17 @@ class WalletFinderEngine:
         order_by: str,
         top_n: int,
         include_vol_merge: bool,
-        preset_key: str,
         cfg: dict[str, Any],
         window_days: int,
         progress_cb: Callable[[float, str], None],
     ) -> dict[str, Any]:
         t0, now_ts = time.perf_counter(), time.time()
         stop_ts = (now_ts - window_days * 86400.0) if window_days > 0 else None
+        win_tag = f"w{window_days}"
+        cache_writes: list[tuple[str, Any]] = []
 
         try:
+            # Bước 1: Leaderboard
             progress_cb(0.05, f"⏳ Bước 1: Kéo Top {top_n} Leaderboard ({cat_code} • {rng_code})...")
             df_lb = self.client.fetch_leaderboard(
                 cat_code, rng_code, order_by, top_n, include_vol_merge, float(cfg["min_net_pnl"]), self.workers
@@ -1070,44 +1008,173 @@ class WalletFinderEngine:
             s1_pass = s1_pass[:top_n]
             drop_s1 = len(skipped)
 
-            ck_prefix = f"v92:{preset_key}:{cat_code}:w{window_days}:z{z_min_dyn:.2f}:"
-            candidates: list[dict[str, Any]] = []
-            todo: list[dict[str, Any]] = []
-            stats = {"t1": 0, "t2": 0, "t3": 0, "clob": 0}
-            cache_writes: list[tuple[str, Any]] = []
-
-            for row in s1_pass:
-                cached = self.cache.get(ck_prefix + row["wallet"])
-                if cached is not None:
-                    kind, payload, stage = cached["kind"], cached["payload"], cached["stage"]
-                    payload["rank"] = row["rank"]
-                    (candidates if kind == "cand" else skipped).append(payload)
-                    stats[stage] = stats.get(stage, 0) + 1
+            # Tầng 1: Độ tươi & Diệt sớm bán non
+            t1_map, t1_todo = {}, []
+            for r in s1_pass:
+                c_val = self.cache.get(f"v9_t1:{r['wallet']}")
+                if c_val is not None:
+                    t1_map[r["wallet"]] = c_val
                 else:
-                    todo.append(row)
+                    t1_todo.append(r["wallet"])
 
-            if todo:
+            if t1_todo:
                 with ThreadPoolExecutor(max_workers=self.workers) as ex:
-                    futs = [
-                        ex.submit(
-                            self._audit_single_wallet,
-                            row, cat_code, cfg, window_days, stop_ts, now_ts, z_min_dyn, evt_max_z,
-                        )
-                        for row in todo
-                    ]
+                    for done, fut in enumerate(as_completed([ex.submit(self._pull_tier1, w) for w in t1_todo]), 1):
+                        w, acts = fut.result()
+                        t1_map[w] = acts
+                        if acts:
+                            cache_writes.append((f"v9_t1:{w}", acts))
+                        if done % 4 == 0 or done == len(t1_todo):
+                            progress_cb(0.15 + 0.22 * done / len(t1_todo), f"⚡ Tầng 1: Sàng độ tươi {done}/{len(t1_todo)} • 429s: {self.client.rate_429_count}")
+
+            t1_pass = []
+            quick_zs_floor = max(35.0, float(cfg["min_zero_sell_pct"]) - 20.0)
+            for row in s1_pass:
+                acts = t1_map.get(row["wallet"], [])
+                valid_ts = [t for a in acts if (t := to_epoch(a.get("timestamp") or a.get("created_at"))) is not None]
+                if not valid_ts:
+                    skipped.append({**row, "gate": "Tầng 1: Ngừng hoạt động", "reason": "Không có Activity gần đây"})
+                    continue
+                days_idle = max(0.0, (now_ts - max(valid_ts)) / 86400.0)
+                if days_idle > cfg["max_inactive_days"]:
+                    skipped.append({**row, "gate": "Tầng 1: Độ tươi", "reason": f"Ngừng đánh {days_idle:.1f}d > {cfg['max_inactive_days']:.0f}d"})
+                    continue
+                cid_sells: dict[str, int] = {}
+                for a in acts:
+                    cid = str(a.get("condition_id") or "").strip()
+                    if cid:
+                        cid_sells.setdefault(cid, 0)
+                        if str(a.get("type") or "TRADE").upper() == "TRADE" and str(a.get("side") or "").upper() == "SELL":
+                            cid_sells[cid] += 1
+                if len(cid_sells) >= 10:
+                    q_zs = sum(1 for v in cid_sells.values() if v == 0) / len(cid_sells) * 100.0
+                    if q_zs < quick_zs_floor:
+                        skipped.append({**row, "gate": "Tầng 1: Bán sớm", "reason": f"Quick Zero-Sell {q_zs:.0f}% < {quick_zs_floor:.0f}%"})
+                        continue
+                t1_pass.append(row)
+            drop_t1 = len(s1_pass) - len(t1_pass)
+
+            # Tầng 2: Snapshot 4 trạng thái + next_cursor
+            t2_snaps, t2_todo = {}, []
+            for r in t1_pass:
+                c_val = self.cache.get(f"v9_t2:{win_tag}:{r['wallet']}")
+                if c_val is not None:
+                    t2_snaps[r["wallet"]] = c_val
+                else:
+                    t2_todo.append(r["wallet"])
+
+            if t2_todo:
+                with ThreadPoolExecutor(max_workers=self.workers) as ex:
+                    for done, fut in enumerate(as_completed([ex.submit(self._pull_tier2, w, stop_ts) for w in t2_todo]), 1):
+                        w, snap = fut.result()
+                        t2_snaps[w] = snap
+                        cache_writes.append((f"v9_t2:{win_tag}:{w}", snap))
+                        if done % 3 == 0 or done == len(t2_todo):
+                            progress_cb(0.40 + 0.22 * done / len(t2_todo), f"⚡ Tầng 2: Soi sổ lệnh {done}/{len(t2_todo)} • 429s: {self.client.rate_429_count}")
+
+            t2_pass = []
+            for row in t1_pass:
+                snap = t2_snaps.get(row["wallet"], {})
+                all_rows = [x for st_n in SETTLED_STATUSES for x in snap.get(st_n, {}).get("rows", [])]
+                any_more = any(snap.get(st_n, {}).get("has_more", False) for st_n in SETTLED_STATUSES)
+                if not any_more and len(all_rows) < cfg["min_markets"]:
+                    skipped.append({**row, "gate": "Tầng 2: Cỡ mẫu", "reason": f"Chỉ có {len(all_rows)} < {cfg['min_markets']} kèo đóng"})
+                    continue
+                if not any_more and sum(sf(p.get("realized_pnl")) + sf(p.get("unrealized_pnl")) for p in all_rows) <= 0:
+                    skipped.append({**row, "gate": "Tầng 2: Âm ROI", "reason": "Net PnL sổ cái ≤ 0"})
+                    continue
+                t2_pass.append(row)
+            drop_t2 = len(t1_pass) - len(t2_pass)
+
+            # Tầng 3: Deep Audit nối tiếp start_cursor
+            t3_data, t3_todo = {}, []
+            for r in t2_pass:
+                c_val = self.cache.get(f"v9_t3:{win_tag}:{r['wallet']}")
+                if c_val is not None:
+                    t3_data[r["wallet"]] = (c_val["pos"], c_val["act"], bool(c_val.get("truncated", False)), bool(c_val.get("sells_complete", True)))
+                else:
+                    t3_todo.append(r["wallet"])
+
+            if t3_todo:
+                with ThreadPoolExecutor(max_workers=self.workers) as ex:
+                    futs = [ex.submit(self._pull_tier3, w, t2_snaps[w], int(cfg["max_act_pages"]), int(cfg["max_markets"]), stop_ts) for w in t3_todo]
                     for done, fut in enumerate(as_completed(futs), 1):
-                        kind, payload, stage = fut.result()
-                        (candidates if kind == "cand" else skipped).append(payload)
-                        stats[stage] = stats.get(stage, 0) + 1
-                        cache_writes.append((ck_prefix + payload["wallet"], {"kind": kind, "payload": payload, "stage": stage}))
-                        if done % 3 == 0 or done == len(todo):
-                            progress_cb(
-                                0.12 + 0.86 * (done / len(todo)),
-                                f"⚡ Streaming {done}/{len(todo)} ví • Đạt: {len(candidates)} • 429s: {self.client.rate_429_count}",
-                            )
+                        w, full_pos, full_act, is_tr, sells_ok = fut.result()
+                        t3_data[w] = (full_pos, full_act, is_tr, sells_ok)
+                        if full_pos:
+                            cache_writes.append((f"v9_t3:{win_tag}:{w}", {"pos": full_pos, "act": full_act, "truncated": is_tr, "sells_complete": sells_ok}))
+                        if done % 2 == 0 or done == len(t3_todo):
+                            progress_cb(0.64 + 0.24 * done / len(t3_todo), f"🔬 Tầng 3: Kiểm toán 4 Lưới {done}/{len(t3_todo)} • 429s: {self.client.rate_429_count}")
+
+            pre_cands: list[tuple[dict[str, Any], pd.DataFrame, list[dict[str, Any]]]] = []
+            for row in t2_pass:
+                w = row["wallet"]
+                full_pos, full_act, is_tr, sells_ok = t3_data.get(w, ([], [], False, True))
+                settled_cnt = sum(1 for p in full_pos if str(p.get("status") or p.get("_q") or "").upper() != "OPEN")
+                if is_tr or settled_cnt > int(cfg["max_markets"]):
+                    skipped.append({**row, "gate": "Tầng 3: Chặn Bot / Cắt cụt", "reason": f"Vượt trần > {int(cfg['max_markets']):,} kèo đóng"})
+                    continue
+                ledger = LedgerBuilder.build(full_pos, full_act, sells_complete=sells_ok, window_days=window_days, now_ts=now_ts)
+                ev0 = WalletEvaluator.evaluate(ledger, cfg, cat_code, z_min_dyn, evt_max_z, clob_probe=None, now_ts=now_ts)
+                if ev0["gates"] >= 3:
+                    pre_cands.append((row, ledger, full_act))
+                else:
+                    skipped.append({**row, "gate": f"Tầng 3 ({ev0['gates']}/4)", "reason": ev0["flags"]})
+
+            # Bước 3B: CLOB Probe riêng cho nhóm 3/4 - 4/4
+            clob_map, clob_todo = {}, []
+            for row, _, full_act in pre_cands:
+                w = row["wallet"]
+                c_val = self.cache.get(f"v9_clob:{w}")
+                if c_val is not None:
+                    clob_map[w] = c_val
+                else:
+                    clob_todo.append((w, full_act))
+
+            if clob_todo:
+                progress_cb(0.90, f"📡 Bước 3B: Đo CLOB +1m/CLV cho {len(clob_todo)} ứng viên...")
+                with ThreadPoolExecutor(max_workers=min(8, len(clob_todo))) as ex:
+                    futs = {ex.submit(ClobTransferAnalyzer.probe, self.client, act, 12): w for w, act in clob_todo}
+                    for done, fut in enumerate(as_completed(futs), 1):
+                        w = futs[fut]
+                        pr = fut.result()
+                        clob_map[w] = pr
+                        cache_writes.append((f"v9_clob:{w}", pr))
+                        progress_cb(0.90 + 0.08 * done / len(clob_todo), f"📡 CLOB Probe: {done}/{len(clob_todo)} ví...")
 
             if cache_writes:
                 self.cache.set_many(cache_writes)
+
+            candidates = []
+            for row, ledger, _ in pre_cands:
+                w = row["wallet"]
+                ev = WalletEvaluator.evaluate(ledger, cfg, cat_code, z_min_dyn, evt_max_z, clob_probe=clob_map.get(w), now_ts=now_ts)
+                candidates.append(
+                    {
+                        "rank": row["rank"],
+                        "verdict": ev["verdict"],
+                        "maturity": ev["maturity"],
+                        "user_name": row["user_name"],
+                        "wallet": w,
+                        "med_pos": ev["med_pos"],
+                        "n_events": ev["n_events"],
+                        "hold_redeem": ev["hold_redeem"],
+                        "pnl_disp": ev["pnl_disp"],
+                        "edge_z": ev["edge_z"],
+                        "shrunk_log_g_pct": ev["shrunk_log_g_pct"],
+                        "wf_label": ev["wf_label"],
+                        "clob_drift_1m_c": ev["clob_drift_1m_c"],
+                        "clob_clv_60s_c": ev["clob_clv_60s_c"],
+                        "maker_ratio_pct": ev["maker_ratio_pct"],
+                        "execution_class": ev["execution_class"],
+                        "profile_url": row["profile_url"],
+                        "flags": ev["flags"],
+                        "_gates": ev["gates"],
+                        "_sniper": ev["sniper_kill"],
+                        "_deflated_z": ev["deflated_z"],
+                        "_log_g_lcb": ev["shrunk_log_g_lcb_pct"],
+                    }
+                )
 
             cand_df = pd.DataFrame(candidates)
             if not cand_df.empty:
@@ -1125,10 +1192,10 @@ class WalletFinderEngine:
                     "window_days": window_days,
                     "total_lb": total_lb,
                     "drop_s1": drop_s1,
-                    "drop_t1": stats["t1"],
-                    "drop_t2": stats["t2"],
-                    "t3_audited": stats["t3"] + stats["clob"],
-                    "clob_probed": stats["clob"],
+                    "drop_t1": drop_t1,
+                    "drop_t2": drop_t2,
+                    "t3_audited": len(t2_pass),
+                    "clob_probed": len(pre_cands),
                     "z_min_dyn": z_min_dyn,
                     "evt_max_z": evt_max_z,
                     "rate_429": self.client.rate_429_count,
@@ -1143,10 +1210,10 @@ class WalletFinderEngine:
 # ======================== 7. STREAMLIT UI ========================
 def render_ui() -> None:
     cache_mgr = DiskCache()
-    st.session_state.setdefault("scan_pack_v92", None)
+    st.session_state.setdefault("scan_pack_v9", None)
 
     with st.sidebar:
-        st.header(f"🔒 Finder v{VERSION} (Streaming OOP)")
+        st.header(f"🔒 Finder v{VERSION} (OOP)")
         preset_name = st.radio("Bộ luật khóa cứng:", options=list(STRATEGY_PRESETS.keys()), index=1)
         cfg = STRATEGY_PRESETS[preset_name]
 
@@ -1156,7 +1223,7 @@ def render_ui() -> None:
             format_func=lambda d: "Toàn bộ lịch sử" if d == 0 else f"{d} ngày gần nhất",
             index=0,
         )
-        workers_in = st.slider("Số luồng song song", min_value=6, max_value=24, value=DEFAULT_WORKERS, step=2)
+        workers_in = st.slider("Số luồng song song", min_value=8, max_value=36, value=DEFAULT_WORKERS, step=4)
 
         st.divider()
         st.markdown(
@@ -1173,7 +1240,7 @@ def render_ui() -> None:
         )
         st.divider()
         cached_cnt = cache_mgr.count()
-        st.caption(f"💾 SQLite Cache gọn (TTL 12h): **{cached_cnt:,}** ví")
+        st.caption(f"💾 SQLite Disk Cache (TTL 12h): **{cached_cnt:,}** bản ghi")
         if cached_cnt > 0 and st.button("🧹 Xóa SQLite Cache", use_container_width=True):
             cache_mgr.clear()
             st.toast("Đã dọn sạch SQLite Cache!")
@@ -1181,13 +1248,12 @@ def render_ui() -> None:
 
     st.title(f"⚡ Polymarket Pro Wallet Finder v{VERSION}")
 
-    c1, c2, c3, c4, c5, c6 = st.columns([2.0, 1.3, 0.9, 1.0, 1.0, 1.4])
+    c1, c2, c3, c4, c5, c6 = st.columns([2.0, 1.3, 0.9, 1.0, 1.0, 1.4], vertical_alignment="bottom")
     cat_lbl = c1.selectbox("Category", options=list(CATEGORY_OPTIONS.keys()), index=0)
     rng_lbl = c2.selectbox("Range", options=list(RANGE_OPTIONS.keys()), index=0)
     order_by = c3.selectbox("Xếp hạng", options=["PNL", "VOL"], index=0)
     top_n = int(c4.number_input("Top N", min_value=20, max_value=1000, value=300, step=50))
     merge_vol = c5.checkbox("Gộp PNL+VOL", value=False)
-    c6.markdown("<div style='height: 28px'></div>", unsafe_allow_html=True)
     run_btn = c6.button("🚀 QUÉT NHANH", type="primary", use_container_width=True)
 
     cat_code_prev = CATEGORY_OPTIONS[cat_lbl]
@@ -1199,31 +1265,30 @@ def render_ui() -> None:
     )
 
     if run_btn:
-        pbar = st.progress(0.02, text="Khởi động bộ quét Streaming Fail-Fast...")
         engine = WalletFinderEngine(cache=cache_mgr, workers=int(workers_in))
-        try:
-            pack = engine.run(
-                cat_code=CATEGORY_OPTIONS[cat_lbl],
-                rng_code=RANGE_OPTIONS[rng_lbl],
-                order_by=order_by,
-                top_n=top_n,
-                include_vol_merge=merge_vol,
-                preset_key="strict" if cfg["z_strict"] else "gem",
-                cfg=cfg,
-                window_days=int(window_days),
-                progress_cb=lambda p, m: pbar.progress(min(0.99, max(0.01, p)), text=m),
-            )
-            pbar.empty()
-            if "error" in pack:
-                st.error(pack["error"])
-            else:
-                st.session_state["scan_pack_v92"] = pack
-                st.rerun()
-        except Exception as exc:
-            pbar.empty()
-            st.error(f"Lỗi thực thi: {exc}")
+        with st.status(f"Đang quét Finder v{VERSION}...", expanded=True) as box:
+            bar = st.progress(0.02, text="Khởi động bộ quét đa luồng Fail-Fast...")
+            try:
+                pack = engine.run(
+                    cat_code=CATEGORY_OPTIONS[cat_lbl],
+                    rng_code=RANGE_OPTIONS[rng_lbl],
+                    order_by=order_by,
+                    top_n=top_n,
+                    include_vol_merge=merge_vol,
+                    cfg=cfg,
+                    window_days=int(window_days),
+                    progress_cb=lambda p, m: bar.progress(min(0.99, max(0.01, p)), text=m),
+                )
+                if "error" in pack:
+                    box.update(label=f"❌ {pack['error']}", state="error")
+                else:
+                    bar.progress(1.0, text="Hoàn tất!")
+                    box.update(label=f"✅ Quét xong {pack['meta']['total_lb']} ví trong {pack['meta']['elapsed']}s", state="complete", expanded=False)
+                    st.session_state["scan_pack_v9"] = pack
+            except Exception as exc:
+                box.update(label=f"❌ Lỗi thực thi: {exc}", state="error")
 
-    pack = st.session_state.get("scan_pack_v92")
+    pack = st.session_state.get("scan_pack_v9")
     if not pack:
         return
 
@@ -1244,7 +1309,7 @@ def render_ui() -> None:
     st.caption(
         f"**Phễu Fail-Fast ({m['window_days'] or 'All'}d):** LB `{m['total_lb']}` ➔ "
         f"Bề mặt `-{m['drop_s1']}` ➔ Tầng 1 `-{m['drop_t1']}` ➔ Tầng 2 `-{m['drop_t2']}` ➔ "
-        f"Tầng 3 `{m['t3_audited']}` ➔ CLOB Probe `{m['clob_probed']}` ví"
+        f"Kiểm toán sâu Tầng 3 `{m['t3_audited']}` ➔ CLOB Probe `{m['clob_probed']}` ví"
     )
 
     st.subheader(f"🏆 Ứng Viên Copy-Trade ({len(cand_df)} ví đạt 3/4 – 4/4 • Xếp theo Deflated Event-Z)")
