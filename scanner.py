@@ -1,8 +1,3 @@
-
-
-
-PY icon
-scanner
 """Polymarket Pro Wallet Finder v9.2 — Clean OOP Architecture.
 
 Thiết kế hướng đối tượng độc lập (6 lớp):
