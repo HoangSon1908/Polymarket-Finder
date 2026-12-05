@@ -1248,7 +1248,10 @@ class WalletFinderEngine:
                 c_val = self.cache.get(f"v92s_t1:{row['wallet']}")
                 if c_val is not None:
                     ok, gate, rsn = self._eval_tier1_row(row, c_val, cfg, now_ts, quick_zs_floor)
-                    (t1_pass.append(row) if ok else skipped.append(self._skip_entry(row, gate, rsn)))
+                    if ok:
+                        t1_pass.append(row)
+                    else:
+                        skipped.append(self._skip_entry(row, gate, rsn))
                 else:
                     t1_todo.append(row)
 
@@ -1267,7 +1270,10 @@ class WalletFinderEngine:
                             if acts:
                                 t1_writes.append((f"v92s_t1:{w}", acts))
                             ok, gate, rsn = self._eval_tier1_row(row_by_w[w], acts, cfg, now_ts, quick_zs_floor)
-                            (t1_pass.append(row_by_w[w]) if ok else skipped.append(self._skip_entry(row_by_w[w], gate, rsn)))
+                            if ok:
+                                t1_pass.append(row_by_w[w])
+                            else:
+                                skipped.append(self._skip_entry(row_by_w[w], gate, rsn))
                             _report(0.10 + 0.24 * done_t1 / len(t1_todo), f"⚡ Tầng 1: Sàng độ tươi {done_t1}/{len(t1_todo)} • Đạt: {len(t1_pass)} • 429s: {self.client.rate_429_count}")
                         if t1_writes:
                             self.cache.set_many(t1_writes)
@@ -1281,7 +1287,10 @@ class WalletFinderEngine:
                 c_val = self.cache.get(f"v92s_t2:{win_tag}:{row['wallet']}")
                 if c_val is not None:
                     ok, gate, rsn = self._eval_tier2_snap(c_val, cfg)
-                    (t2_pass.append(row) if ok else skipped.append(self._skip_entry(row, gate, rsn)))
+                    if ok:
+                        t2_pass.append(row)
+                    else:
+                        skipped.append(self._skip_entry(row, gate, rsn))
                 else:
                     t2_todo.append(row)
 
@@ -1299,7 +1308,10 @@ class WalletFinderEngine:
                             done_t2 += 1
                             t2_writes.append((f"v92s_t2:{win_tag}:{w}", snap))
                             ok, gate, rsn = self._eval_tier2_snap(snap, cfg)
-                            (t2_pass.append(row_by_w[w]) if ok else skipped.append(self._skip_entry(row_by_w[w], gate, rsn)))
+                            if ok:
+                                t2_pass.append(row_by_w[w])
+                            else:
+                                skipped.append(self._skip_entry(row_by_w[w], gate, rsn))
                             _report(0.36 + 0.24 * done_t2 / len(t2_todo), f"⚡ Tầng 2: Soi sổ lệnh {done_t2}/{len(t2_todo)} • Đạt: {len(t2_pass)} • 429s: {self.client.rate_429_count}")
                         if t2_writes:
                             self.cache.set_many(t2_writes)
