@@ -1457,4 +1457,3 @@ def render_ui() -> None:
 
 if __name__ == "__main__":
     render_ui()
-Evaluating code structure size
