@@ -1,10 +1,13 @@
-"""Polymarket Pro Wallet Finder v9.3.1 — Unified Weather Preset (Cloud-Optimized).
+"""Polymarket Pro Wallet Finder v9.3.2 — Unified Preset (Compact 10-Col UI).
 
-Cập nhật v9.3.1 (giữ nguyên toàn bộ logic lọc 1 Preset & SQLite Cache v9.3):
-- Chuẩn hóa E[max Z] theo Bailey & López de Prado (2014) (~3.26 ở 1.000 ví) + mốc FWER 5% (~3.89).
-- Đưa thẳng 2 cột cảnh báo lên đầu bảng chính: Tin cậy Z (🔴/🟡/🟢/⭐) và Phong độ 30d gần nhất.
-- Thống kê nhanh phân tầng Z & số ví Âm 30d ngay phía trên bảng kết quả.
-- Đổi khóa session_state sang v931 để tránh xung đột bảng cũ khi cập nhật trên Streamlit Cloud.
+Cập nhật v9.3.2 (giữ nguyên toàn bộ logic lọc 1 Preset & SQLite Cache v93):
+- Thu gọn bảng ứng viên từ 19 xuống 10 cột dễ đọc, bỏ 2 nút tải file (.txt / .json).
+- Gộp Tin cậy Z vào Edge | Z (Δ), WF 30d vào Độ đều (Kỳ 30d), Kèo 30d vào Sự kiện (Kèo 30d),
+  đổi Hold • ZS • RD sang tiếng Việt không viết tắt, bổ sung % lãi cho exTop5 & chú thích caption.
+- Mở sẵn bảng xem chi tiết lưới thiếu & cảnh báo khi <= 15 ví, thêm cờ cảnh báo hiển thị
+  (không xóa cứng): exTop5 < 10%, Hedge sát trần (7%-10%), lỗ OPEN sát trần (20%-35%).
+- Giữ nguyên cột chẩn đoán ẩn (Size 30d, 20-80¢, Hedge %, OPEN PnL, 0x) bên trong bảng cảnh báo.
+- Đổi khóa session_state sang v932 để tránh KeyError bảng cũ khi cập nhật trên Streamlit Cloud.
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ import requests
 from requests.adapters import HTTPAdapter
 import streamlit as st
 
-VERSION = "9.3.1"
+VERSION = "9.3.2"
 st.set_page_config(
     page_title=f"Polymarket Pro Wallet Finder v{VERSION}",
     page_icon="⚡",
@@ -131,6 +134,22 @@ def sf(val: Any, default: float = 0.0) -> float:
         return default if (math.isnan(f) or math.isinf(f)) else f
     except (ValueError, TypeError):
         return default
+
+
+def fmt_signed_usd(val: float) -> str:
+    if abs(val) < 0.5:
+        return "$0"
+    return f"+${val:,.0f}" if val > 0 else f"-${abs(val):,.0f}"
+
+
+def fmt_compact_usd(val: float) -> str:
+    if abs(val) < 0.5:
+        return "$0"
+    sign = "+" if val > 0 else "-"
+    av = abs(val)
+    if av >= 1000.0:
+        return f"{sign}${av / 1000.0:,.1f}k"
+    return f"{sign}${av:,.0f}"
 
 
 def clean_text(val: Any, max_len: int = 48) -> str:
@@ -510,7 +529,7 @@ class PolymarketV2Client:
                             "pnl_usdc": round(pnl, 2),
                             "ui_vol_usdc": round(vol, 2),
                             "pnl_to_ui_vol_pct": pv,
-                            "profile_url": f"https://polymarket.com/profile/{w}",
+                            "profile_url": f"[https://polymarket.com/profile/](https://polymarket.com/profile/){w}",
                         }
                     else:
                         wmap[w]["rank"] = min(rank, wmap[w]["rank"])
@@ -798,14 +817,19 @@ class WalletEvaluator:
         open_df = pos_df[pos_df["status"] == "OPEN"].copy() if not pos_df.empty else pd.DataFrame()
         if settled.empty:
             return {
-                "gates": 0, "verdict": "❌ KHÔNG CÓ KÈO ĐÓNG",
-                "z_tier": "🔴 Yếu (<2.5)", "recent_30d_status": "⚪ Ít (0 kèo)",
+                "gates": 0, "verdict": "❌ KHÔNG CÓ KÈO ĐÓNG", "verdict_short": "❌ 0/4",
+                "z_tier": "🔴 Yếu (<2.5)",
+                "recent_30d_status": "⚪ Ít (0 kèo)", "recent_30d_disp": "⚪ Ít (0 kèo)",
                 "pnl_30d": 0.0, "roi_30d": 0.0, "is_recent_neg": False,
-                "maturity": "🌱 Mới (?T)", "med_pos": 0.0, "n_events": 0, "markets_30d": 0,
-                "hold_redeem": "—", "pnl_disp": "$0 (+0.0%)", "roi_pct": 0.0, "cap_edge_pct": 0.0,
-                "z_score": 0.0, "deflated_z": round(-evt_max_z, 3), "edge_z": "+0.0% | Z=0.00",
+                "maturity": "🌱 Mới (?T)", "consistency_disp": "🌱 ?T · 0/0 kỳ",
+                "med_pos": 0.0, "n_events": 0, "markets_30d": 0, "events_30d_disp": "0 (0 kèo/30d)",
+                "hold_redeem": "—", "hold_disp": "—",
+                "pnl_disp": "$0 (+0.0%)", "roi_pct": 0.0, "cap_edge_pct": 0.0,
+                "z_score": 0.0, "deflated_z": round(-evt_max_z, 3),
+                "edge_z": "+0.0% | Z=0.00", "edge_z_disp": "🔴 +0.0% | Z=0.00",
                 "wf_label": "0/0", "core_pct": 0.0, "high_fav_pct": 0.0, "hedged_pct": 0.0,
-                "ex_top5": 0.0, "open_pnl": 0.0, "flags": "Chưa có vị thế đã đóng",
+                "ex_top5": 0.0, "ex_top5_pct": None, "ex_top5_disp": "$0 (N/A)",
+                "open_pnl": 0.0, "flags": "Chưa có vị thế đã đóng",
             }
 
         ref_now = time.time() if now_ts is None else now_ts
@@ -826,13 +850,13 @@ class WalletEvaluator:
         deflated_z = z_score - evt_max_z
 
         if z_score >= fwer_z:
-            z_tier = "🟢 Vượt 5% ⭐"
+            z_tier, z_icon = "🟢 Vượt 5% ⭐", "🟢⭐"
         elif z_score >= evt_max_z:
-            z_tier = "🟢 Vượt nhiễu"
+            z_tier, z_icon = "🟢 Vượt nhiễu", "🟢"
         elif z_score >= 2.5:
-            z_tier = "🟡 TB (2.5–E[max])"
+            z_tier, z_icon = "🟡 TB (2.5–E[max])", "🟡"
         else:
-            z_tier = "🔴 Yếu (<2.5)"
+            z_tier, z_icon = "🔴 Yếu (<2.5)", "🔴"
 
         # Lưới 1: Cỡ mẫu độc lập, số kèo đủ lịch sử đối chiếu & thời gian giữ (đã bỏ lọc Size tối thiểu)
         matched = settled[settled["has_act_match"]]
@@ -908,9 +932,20 @@ class WalletEvaluator:
             sm_tag = f" (SM:{sm_mkts})" if sm_mkts else ""
             f4.append(f"Hedge {hedged_pct:.0f}%{sm_tag}≥{cfg['max_hedged_pct']:.0f}%")
         if cfg["require_ex_top5"] and ex_top5 <= 0:
-            f4.append(f"exTop5 ${ex_top5:+,.0f}≤0")
+            f4.append(f"exTop5 {fmt_signed_usd(ex_top5)}≤0")
         if open_baghold:
-            f4.append(f"Gồng lỗ OPEN ${open_pnl:+,.0f}")
+            f4.append(f"Gồng lỗ OPEN {fmt_signed_usd(open_pnl)}")
+
+        # Hiển thị exTop5 kèm % lãi (chỉ cảnh báo khi < 10%, không xóa cứng)
+        ex_top5_pct: float | None = (ex_top5 / tot_pnl * 100.0) if tot_pnl > 0 else None
+        if ex_top5_pct is None:
+            ex_top5_disp = f"🔴 {fmt_signed_usd(ex_top5)} (N/A)"
+        elif ex_top5 <= 0:
+            ex_top5_disp = f"🔴 {fmt_signed_usd(ex_top5)} ({ex_top5_pct:+.1f}%)"
+        elif ex_top5_pct < 10.0:
+            ex_top5_disp = f"⚠️ ${ex_top5:,.0f} ({ex_top5_pct:.1f}%)"
+        else:
+            ex_top5_disp = f"${ex_top5:,.0f} ({ex_top5_pct:.0f}%)"
 
         # Phong độ 30d trượt gần nhất + Độ dày tháng & WF 30d (tham khảo trực quan, không chặn cứng)
         ts_valid = settled["last_ts"].dropna()
@@ -931,23 +966,27 @@ class WalletEvaluator:
         is_recent_neg = bool(n_30d >= 5 and pnl_30d < -0.5)
         if n_30d < 5:
             recent_30d_status = f"⚪ Ít ({n_30d} kèo)"
+            recent_30d_disp = f"⚪ Ít ({n_30d} kèo)"
         elif pnl_30d < -0.5:
-            recent_30d_status = f"🔴 Âm (${pnl_30d:+,.0f} | {roi_30d:+.1f}%)"
+            recent_30d_status = f"🔴 Âm ({fmt_signed_usd(pnl_30d)} | {roi_30d:+.1f}%)"
+            recent_30d_disp = f"🔴 {fmt_compact_usd(pnl_30d)} ({roi_30d:+.1f}%)"
         elif pnl_30d > 0.5:
-            recent_30d_status = f"🟢 Dương (${pnl_30d:+,.0f} | {roi_30d:+.1f}%)"
+            recent_30d_status = f"🟢 Dương ({fmt_signed_usd(pnl_30d)} | {roi_30d:+.1f}%)"
+            recent_30d_disp = f"🟢 {fmt_compact_usd(pnl_30d)} ({roi_30d:+.1f}%)"
         else:
             recent_30d_status = f"🟡 Hòa ($0 | {roi_30d:+.1f}%)"
+            recent_30d_disp = f"🟡 $0 ({roi_30d:+.1f}%)"
 
         if len(ts_valid) >= 10:
             months = pd.to_datetime(ts_valid, unit="s", utc=True).dt.strftime("%Y-%m")
             m_pnl = settled.loc[ts_valid.index].groupby(months)["total_pnl"].sum()
             n_m, pos_m = len(m_pnl), int((m_pnl > 0).sum())
             if n_m >= 3 and pos_m == n_m:
-                maturity = f"🏆 Đều ({pos_m}/{n_m}T)"
+                maturity, mat_short = f"🏆 Đều ({pos_m}/{n_m}T)", f"🏆 {pos_m}/{n_m}T"
             elif n_m >= 3 and pos_m >= 2:
-                maturity = f"🌿 Khá ({pos_m}/{n_m}T)"
+                maturity, mat_short = f"🌿 Khá ({pos_m}/{n_m}T)", f"🌿 {pos_m}/{n_m}T"
             else:
-                maturity = f"🌱 Mới ({pos_m}/{n_m}T)"
+                maturity, mat_short = f"🌱 Mới ({pos_m}/{n_m}T)", f"🌱 {pos_m}/{n_m}T"
 
             wf_pos, wf_tot = 0, 0
             for lo, hi in ((90, 60), (60, 30), (30, -1)):
@@ -957,51 +996,67 @@ class WalletEvaluator:
                     wf_pos += int(pnl_arr[mask].sum() > 0)
             wf_label = f"{wf_pos}/{wf_tot}"
         else:
-            maturity = "🌱 Mới (?T)"
+            maturity, mat_short = "🌱 Mới (?T)", "🌱 ?T"
             wf_label = "0/0"
 
         gates = int(not f1) + int(not f2) + int(not f3) + int(not f4)
         if gates == 4:
-            verdict = "🟢 ĐẠT CHUẨN 4/4"
+            verdict, verdict_short = "🟢 ĐẠT CHUẨN 4/4", "🟢 4/4"
         elif gates == 3:
-            verdict = "🟡 SÁT CHUẨN 3/4"
+            verdict, verdict_short = "🟡 SÁT CHUẨN 3/4", "🟡 3/4"
         else:
-            verdict = f"⚪ RỚT ({gates}/4)"
+            verdict, verdict_short = f"⚪ RỚT ({gates}/4)", f"⚪ {gates}/4"
 
+        # Cảnh báo hiển thị (không làm đổi gates) để bù cho các cột đã ẩn trên bảng chính
         notes: list[str] = []
         if not sells_complete:
             notes.append("⚠️ Thiếu SELL cũ (>4.000 lệnh)")
         if deflated_z < 0:
             notes.append(f"⚠️ Z dưới E[max Z]={evt_max_z:.2f}")
         if is_recent_neg:
-            notes.append(f"⚠️ Âm 30d (${pnl_30d:+,.0f})")
+            notes.append(f"⚠️ Âm 30d ({fmt_signed_usd(pnl_30d)})")
+        if ex_top5_pct is not None and 0 < ex_top5_pct < 10.0:
+            notes.append(f"⚠️ exTop5 thấp ({ex_top5_pct:.1f}% lãi)")
+        if 7.0 <= hedged_pct < float(cfg["max_hedged_pct"]):
+            notes.append(f"⚠️ Hedge sát trần ({hedged_pct:.1f}%)")
+        if (not open_baghold) and tot_pnl > 0 and open_pnl < -0.20 * tot_pnl:
+            notes.append(f"⚠️ Lỗ OPEN sát trần ({fmt_signed_usd(open_pnl)} | {open_pnl / tot_pnl * 100.0:+.0f}% lãi)")
 
         all_flags = f1 + f2 + f3 + f4 + notes
         hold_str = f"{med_hold:.1f}h" if has_hold_data else "N/A"
+        edge_z_core = f"{cap_edge:+.1f}% | Z={z_score:.2f} (Δ{deflated_z:+.2f})"
         return {
             "gates": gates,
             "verdict": verdict,
+            "verdict_short": verdict_short,
             "z_tier": z_tier,
             "recent_30d_status": recent_30d_status,
+            "recent_30d_disp": recent_30d_disp,
             "pnl_30d": round(pnl_30d, 2),
             "roi_30d": round(roi_30d, 2),
             "is_recent_neg": is_recent_neg,
             "maturity": maturity,
+            "consistency_disp": f"{mat_short} · {wf_label} kỳ",
             "med_pos": round(med_pos, 1),
             "n_events": n_events,
             "markets_30d": markets_30d,
+            "events_30d_disp": f"{n_events:,} ({markets_30d:,} kèo/30d)",
             "hold_redeem": f"{hold_str} • ZS {zero_sell_pct:.0f}% • RD {redeem_pnl_pct:.0f}%",
-            "pnl_disp": f"${tot_pnl:+,.0f} ({roi_pct:+.1f}%)",
+            "hold_disp": f"{hold_str} • {zero_sell_pct:.0f}% kèo / {redeem_pnl_pct:.0f}% lãi",
+            "pnl_disp": f"{fmt_signed_usd(tot_pnl)} ({roi_pct:+.1f}%)",
             "roi_pct": round(roi_pct, 2),
             "cap_edge_pct": round(cap_edge, 2),
             "z_score": round(z_score, 2),
             "deflated_z": round(deflated_z, 3),
-            "edge_z": f"{cap_edge:+.1f}% | Z={z_score:.2f} (Δ{deflated_z:+.2f})",
+            "edge_z": edge_z_core,
+            "edge_z_disp": f"{z_icon} {edge_z_core}",
             "wf_label": wf_label,
             "core_pct": round(core_pct, 1),
             "high_fav_pct": round(high_fav_pct, 1),
             "hedged_pct": round(hedged_pct, 1),
             "ex_top5": round(ex_top5, 1),
+            "ex_top5_pct": round(ex_top5_pct, 1) if ex_top5_pct is not None else None,
+            "ex_top5_disp": ex_top5_disp,
             "open_pnl": round(open_pnl, 1),
             "flags": " • ".join(all_flags) if all_flags else "Pass 4/4 sạch",
         }
@@ -1337,28 +1392,36 @@ class WalletFinderEngine:
                     candidates.append({
                         "rank": int(row["rank"]),
                         "verdict": ev["verdict"],
+                        "verdict_short": ev["verdict_short"],
                         "z_tier": ev["z_tier"],
                         "recent_30d_status": ev["recent_30d_status"],
+                        "recent_30d_disp": ev["recent_30d_disp"],
                         "pnl_30d": ev["pnl_30d"],
                         "roi_30d": ev["roi_30d"],
                         "maturity": ev["maturity"],
+                        "consistency_disp": ev["consistency_disp"],
                         "user_name": row["user_name"],
                         "wallet": row["wallet"],
                         "med_pos": ev["med_pos"],
                         "n_events": ev["n_events"],
                         "markets_30d": ev["markets_30d"],
+                        "events_30d_disp": ev["events_30d_disp"],
                         "hold_redeem": ev["hold_redeem"],
+                        "hold_disp": ev["hold_disp"],
                         "pnl_disp": ev["pnl_disp"],
                         "roi_pct": ev["roi_pct"],
                         "cap_edge_pct": ev["cap_edge_pct"],
                         "z_score": ev["z_score"],
                         "deflated_z": ev["deflated_z"],
                         "edge_z": ev["edge_z"],
+                        "edge_z_disp": ev["edge_z_disp"],
                         "wf_label": ev["wf_label"],
                         "core_pct": ev["core_pct"],
                         "high_fav_pct": ev["high_fav_pct"],
                         "hedged_pct": ev["hedged_pct"],
                         "ex_top5": ev["ex_top5"],
+                        "ex_top5_pct": ev["ex_top5_pct"],
+                        "ex_top5_disp": ev["ex_top5_disp"],
                         "open_pnl": ev["open_pnl"],
                         "profile_url": row["profile_url"],
                         "flags": ev["flags"],
@@ -1460,7 +1523,7 @@ class WalletFinderEngine:
 def render_ui() -> None:
     cache_mgr = get_disk_cache()
     cfg = UNIFIED_PRESET
-    st.session_state.setdefault("scan_pack_v931", None)
+    st.session_state.setdefault("scan_pack_v932", None)
 
     with st.sidebar:
         st.header(f"🔒 Finder v{VERSION} (Preset Chung)")
@@ -1484,7 +1547,10 @@ def render_ui() -> None:
 * **Lưới 4:** Dải 20–80¢ > `{cfg['min_core_band']:.0f}%` • ≥85¢ ≤ `{cfg['max_high_fav']:.0f}%` • Hedge < `{cfg['max_hedged_pct']:.0f}%` • exTop5 > `$0` • Lỗ OPEN ≤ `{int(cfg['max_open_loss_ratio'] * 100)}%`
             """
         )
-        st.caption("Cảnh báo bảng chính: Tin cậy Z chuẩn Bailey–LdP (🔴/🟡/🟢/⭐) + Phong độ 30d trượt. Vẫn cần vòng kiểm toán CSV.")
+        st.caption(
+            "Bảng chính gọn 10 cột; cảnh báo hiển thị thêm exTop5 < 10%, Hedge sát trần (7%–10%), "
+            "lỗ OPEN sát trần (20%–35%). Vẫn cần vòng kiểm toán CSV."
+        )
         st.divider()
         cached_cnt = cache_mgr.count()
         st.caption(f"💾 SQLite WAL Cache (TTL 12h): **{cached_cnt:,}** bản ghi")
@@ -1534,11 +1600,11 @@ def render_ui() -> None:
                         state="complete",
                         expanded=False,
                     )
-                    st.session_state["scan_pack_v931"] = pack
+                    st.session_state["scan_pack_v932"] = pack
             except Exception as exc:
                 box.update(label=f"❌ Lỗi thực thi: {exc}", state="error")
 
-    pack = st.session_state.get("scan_pack_v931")
+    pack = st.session_state.get("scan_pack_v932")
     if not pack:
         return
 
@@ -1583,73 +1649,85 @@ def render_ui() -> None:
         st.info("Không có ví nào đạt chuẩn 3/4 – 4/4 trong lượt quét này.")
     else:
         cols = [
-            "rank", "verdict", "z_tier", "recent_30d_status", "maturity",
-            "user_name", "wallet", "med_pos", "n_events", "markets_30d",
-            "hold_redeem", "pnl_disp", "edge_z", "wf_label", "core_pct",
-            "hedged_pct", "ex_top5", "open_pnl", "profile_url",
+            "verdict_short",
+            "user_name",
+            "pnl_disp",
+            "edge_z_disp",
+            "ex_top5_disp",
+            "recent_30d_disp",
+            "consistency_disp",
+            "events_30d_disp",
+            "hold_disp",
+            "profile_url",
         ]
         st.dataframe(
             cand_df[cols],
             use_container_width=True,
             hide_index=True,
             column_config={
-                "rank": st.column_config.NumberColumn("Hạng", format="#%d"),
-                "verdict": st.column_config.TextColumn("Kết luận"),
-                "z_tier": st.column_config.TextColumn("Tin cậy Z"),
-                "recent_30d_status": st.column_config.TextColumn("30d gần nhất"),
-                "maturity": st.column_config.TextColumn("Độ đều"),
+                "verdict_short": st.column_config.TextColumn("Kết luận"),
                 "user_name": st.column_config.TextColumn("Tên ví"),
-                "wallet": st.column_config.TextColumn("Địa chỉ 0x"),
-                "med_pos": st.column_config.NumberColumn("Size 30d", format="$%,.0f"),
-                "n_events": st.column_config.NumberColumn("Events", format="%d"),
-                "markets_30d": st.column_config.NumberColumn("Kèo 30d", format="%d"),
-                "hold_redeem": st.column_config.TextColumn("Hold • ZS • RD"),
                 "pnl_disp": st.column_config.TextColumn("Net PnL (ROI)"),
-                "edge_z": st.column_config.TextColumn("Edge | EventZ (Δ)"),
-                "wf_label": st.column_config.TextColumn("WF 30d"),
-                "core_pct": st.column_config.NumberColumn("20–80¢", format="%.0f%%"),
-                "hedged_pct": st.column_config.NumberColumn("Hedge %", format="%.0f%%"),
-                "ex_top5": st.column_config.NumberColumn("exTop5", format="$%,.0f"),
-                "open_pnl": st.column_config.NumberColumn("OPEN PnL", format="$%,.0f"),
+                "edge_z_disp": st.column_config.TextColumn("Edge | Z (Δ)"),
+                "ex_top5_disp": st.column_config.TextColumn("exTop5 (% lãi)"),
+                "recent_30d_disp": st.column_config.TextColumn("30d gần nhất"),
+                "consistency_disp": st.column_config.TextColumn("Độ đều (Kỳ 30d)"),
+                "events_30d_disp": st.column_config.TextColumn("Sự kiện (Kèo 30d)"),
+                "hold_disp": st.column_config.TextColumn("Giữ lệnh (K.bán / Đáo hạn)"),
                 "profile_url": st.column_config.LinkColumn("Profile", display_text="Mở ↗"),
             },
         )
-
-        export_records = [{k: v for k, v in rec.items() if not k.startswith("_")} for rec in cand_df.to_dict("records")]
-        wl_txt = "\n".join(str(r["wallet"]) for r in export_records)
-        js_txt = json.dumps(
-            {"schema_version": VERSION, "meta": m, "candidates": export_records},
-            ensure_ascii=False,
-            separators=(",", ":"),
-            default=str,
-        )
-        cat_tag = str(m["cat"]).lower()
-        d1, d2 = st.columns(2)
-        d1.download_button(
-            f"📋 Tải danh sách 0x ({len(export_records)} ví)",
-            (wl_txt + "\n").encode("utf-8"),
-            f"wallets_{cat_tag}.txt",
-            "text/plain",
-            use_container_width=True,
-        )
-        d2.download_button(
-            f"📥 Tải finder_v931_{cat_tag}.json",
-            js_txt.encode("utf-8"),
-            f"finder_v931_{cat_tag}.json",
-            "application/json",
-            use_container_width=True,
+        st.caption(
+            f"**Màu Z** *(so với nhiễu cực đại `E[max Z]` = {m['evt_max_z']:.2f} và `FWER 5%` = {m['fwer_z']:.2f} trên {m['total_lb']} ví thực quét)*: "
+            f"🟢⭐ Vượt 5% (Z ≥ {m['fwer_z']:.2f}) • 🟢 Vượt nhiễu (Z ≥ {m['evt_max_z']:.2f}) • "
+            f"🟡 TB (2.5 ≤ Z < {m['evt_max_z']:.2f}) • 🔴 Yếu (Z < 2.5, dễ ăn may) • **Δ** = `Z − E[max Z]`.\n\n"
+            "**Độ đều (Kỳ 30d):** 🏆 dương mọi tháng (≥3T) • 🌿 dương đa số tháng (≥3T) • 🌱 ví mới (<3T) • "
+            "**X/Y kỳ (WF):** số chặng 30 ngày gần nhất lãi dương (tối đa 3 chặng ~90d). "
+            "**Sự kiện (Kèo 30d):** số trận/sự kiện độc lập trong cửa sổ quét và số thị trường lẻ đóng 30 ngày gần nhất. "
+            "**K.bán / Đáo hạn:** % số kèo không bán non / % tiền lãi giữ tới đáo hạn `$1`. "
+            "**exTop5 (% lãi):** lãi còn lại sau khi bỏ 5 kèo thắng lớn nhất (`⚠️` nếu dưới 10% lãi — chỉ cảnh báo, không xóa cứng)."
         )
 
         sub_flags = cand_df[(cand_df["_gates"] == 3) | cand_df["flags"].str.contains("⚠️", na=False)][
-            ["user_name", "verdict", "z_tier", "recent_30d_status", "maturity", "wallet", "flags"]
+            ["user_name", "verdict_short", "z_tier", "recent_30d_disp", "med_pos", "core_pct", "hedged_pct", "open_pnl", "wallet", "flags"]
         ]
         if not sub_flags.empty:
-            with st.expander(f"🔍 Xem chi tiết lưới thiếu & cảnh báo ({len(sub_flags)} ví)", expanded=False):
-                st.dataframe(sub_flags, use_container_width=True, hide_index=True)
+            with st.expander(
+                f"🔍 Xem chi tiết lưới thiếu & cảnh báo ({len(sub_flags)} ví)",
+                expanded=(len(sub_flags) <= 15),
+            ):
+                st.dataframe(
+                    sub_flags,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "user_name": st.column_config.TextColumn("Tên ví"),
+                        "verdict_short": st.column_config.TextColumn("Kết luận"),
+                        "z_tier": st.column_config.TextColumn("Tin cậy Z"),
+                        "recent_30d_disp": st.column_config.TextColumn("30d gần nhất"),
+                        "med_pos": st.column_config.NumberColumn("Size 30d", format="$%,.0f"),
+                        "core_pct": st.column_config.NumberColumn("20–80¢", format="%.0f%%"),
+                        "hedged_pct": st.column_config.NumberColumn("Hedge %", format="%.0f%%"),
+                        "open_pnl": st.column_config.NumberColumn("OPEN PnL", format="$%,.0f"),
+                        "wallet": st.column_config.TextColumn("Địa chỉ 0x"),
+                        "flags": st.column_config.TextColumn("Lưới thiếu & cảnh báo"),
+                    },
+                )
 
     if not skipped_df.empty:
         with st.expander(f"⚪ Chi tiết toàn bộ {len(skipped_df)} ví bị loại", expanded=False):
-            st.dataframe(skipped_df[["rank", "gate", "user_name", "wallet", "reason"]], use_container_width=True, hide_index=True)
+            st.dataframe(
+                skipped_df[["rank", "gate", "user_name", "wallet", "reason"]],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "rank": st.column_config.NumberColumn("Hạng", format="#%d"),
+                    "gate": st.column_config.TextColumn("Chặng loại"),
+                    "user_name": st.column_config.TextColumn("Tên ví"),
+                    "wallet": st.column_config.TextColumn("Địa chỉ 0x"),
+                    "reason": st.column_config.TextColumn("Lý do"),
+                },
+            )
 
 
 if __name__ == "__main__":
