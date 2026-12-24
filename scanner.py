@@ -510,7 +510,7 @@ class PolymarketV2Client:
                             "pnl_usdc": round(pnl, 2),
                             "ui_vol_usdc": round(vol, 2),
                             "pnl_to_ui_vol_pct": pv,
-                            "profile_url": f"[https://polymarket.com/profile/](https://polymarket.com/profile/){w}",
+                            "profile_url": f"https://polymarket.com/profile/{w}",
                         }
                     else:
                         wmap[w]["rank"] = min(rank, wmap[w]["rank"])
